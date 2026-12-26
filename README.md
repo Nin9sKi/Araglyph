@@ -24,6 +24,10 @@
   <a href="https://paypal.me/nines9s?locale.x=en_US&amp;country.x=EG"><img alt="Support 7arf via PayPal" src="https://img.shields.io/badge/Support%20via-PayPal-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white"></a>
 </p>
 
+<p align="center">
+  <img alt="Discord: ninestens" src="https://img.shields.io/badge/Discord-ninestens-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white">
+</p>
+
 ---
 
 ## What is 7arf?
@@ -271,4 +275,8 @@ The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic dat
 <p align="center">If 7arf makes your life a little easier and you'd like to support my work, a donation would mean a lot to me. No pressure, just a little love for the project! 💙</p>
 <p align="center">
   <a href="https://paypal.me/nines9s?locale.x=en_US&amp;country.x=EG"><img alt="Support 7arf via PayPal" src="https://img.shields.io/badge/Support%20via-PayPal-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
+  <img alt="Discord: ninestens" src="https://img.shields.io/badge/Discord-ninestens-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white">
 </p>
