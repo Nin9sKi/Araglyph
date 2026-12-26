@@ -4,6 +4,7 @@
 use crate::tsf::*;
 use std::{
     ffi::c_void,
+    io::Write,
     os::windows::process::CommandExt,
     path::Path,
     process::Command,
@@ -13,67 +14,84 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Com::*, LibraryLoader::*, Registry::*},
-        UI::{Input::KeyboardAndMouse::*, TextServices::*, WindowsAndMessaging::*},
+        UI::{Input::KeyboardAndMouse::*, TextServices::*},
     },
     core::*,
 };
 
-pub const DIR: &str = r"C:\Program Files\7arf";
 pub const DLL_VER: &str = "020";
 
-/// Switches the current desktop session away from 7arf onto another installed layout
-/// (preferring English US `0x0409`, or any non-0x0C01 layout) before disabling or
-/// unregistering 7arf so active host apps can safely end compositions and unload DLLs.
-pub fn deactivate_session() -> Result<()> {
-    unsafe {
-        let profiles: ITfInputProcessorProfiles =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        let mgr: ITfInputProcessorProfileMgr = profiles.cast()?;
-        let mut active = TF_INPUTPROCESSORPROFILE::default();
-        let is_7arf = mgr
-            .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)
-            .is_ok()
-            && active.clsid == SERVICE
-            && active.guidProfile == PROFILE;
+thread_local! {
+    static REPORT: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+}
 
-        if is_7arf {
-            let mut layouts = [HKL::default(); 128];
-            let n = GetKeyboardLayoutList(Some(&mut layouts)).max(0) as usize;
-            let fallback = layouts[..n]
-                .iter()
-                .copied()
-                .find(|h| h.0 as usize as u16 == 0x0409)
-                .or_else(|| {
-                    layouts[..n]
-                        .iter()
-                        .copied()
-                        .find(|h| h.0 as usize as u16 != LANG)
-                });
-            if let Some(hkl) = fallback {
-                let lang = hkl.0 as usize as u16;
-                let _ = mgr.ActivateProfile(
-                    TF_PROFILETYPE_KEYBOARDLAYOUT,
-                    lang,
-                    &GUID::zeroed(),
-                    &GUID::zeroed(),
-                    hkl,
-                    TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
-                );
-                let _ = ActivateKeyboardLayout(hkl, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
-                let fg = GetForegroundWindow();
-                if !fg.is_invalid() {
-                    let _ = PostMessageW(
-                        Some(fg),
-                        WM_INPUTLANGCHANGEREQUEST,
-                        WPARAM(0),
-                        LPARAM(hkl.0 as isize),
-                    );
-                }
-            }
+pub fn report(line: &str) {
+    REPORT.with_borrow_mut(|file| {
+        if let Some(file) = file {
+            let _ = writeln!(file, "{line}");
         }
-        CoFreeUnusedLibraries();
-        Ok(())
+    });
+}
+
+/// Keep the HRESULT from Windows and attach the failing API for setup diagnostics.
+pub fn step<T>(operation: &str, result: Result<T>) -> Result<T> {
+    result.map_err(|e| {
+        report(&format!("{operation} failed 0x{:08X}", e.code().0));
+        Error::new(e.code(), format!("{operation}: {}", e.message()))
+    })
+}
+
+pub fn run_helper(task: fn() -> Result<()>) {
+    // A diagnostic file is created only when explicitly requested by setup.
+    let mut args = std::env::args_os();
+    let log = args.find(|v| v == "--log").and_then(|_| args.next());
+    if let Some(path) = log {
+        REPORT.with_borrow_mut(|file| *file = std::fs::File::create_new(path).ok());
     }
+    let outcome = unsafe {
+        step(
+            "CoInitializeEx(STA)",
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok(),
+        )
+        .and_then(|_| {
+            let result = task();
+            CoUninitialize();
+            result
+        })
+    };
+    let detail = match &outcome {
+        Ok(()) => "OK".to_owned(),
+        Err(err) => format!("{err}"),
+    };
+    report(&format!("{}-bit STA {detail}", usize::BITS));
+    if let Err(err) = outcome {
+        eprintln!("{detail}");
+        std::process::exit(err.code().0);
+    }
+}
+
+pub fn install_dir() -> Result<std::path::PathBuf> {
+    // Both probes must resolve the native Program Files folder, including WOW64.
+    let mut data = [0u16; 1024];
+    let mut bytes = size_of_val(&data) as u32;
+    unsafe {
+        step(
+            "Native ProgramFilesDir",
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion"),
+                w!("ProgramFilesDir"),
+                RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+            .ok(),
+        )?;
+    }
+    let root =
+        String::from_utf16_lossy(&data[..data.iter().position(|&v| v == 0).unwrap_or(data.len())]);
+    Ok(std::path::PathBuf::from(root).join("7arf"))
 }
 
 /// Add or remove 7arf's unique TIP profile in the Windows language switcher.
@@ -83,25 +101,12 @@ pub fn deactivate_session() -> Result<()> {
 pub fn switcher(enable: bool) -> Result<()> {
     if enable {
         preflight()?;
-    } else {
-        let _ = deactivate_session();
     }
     unsafe {
         let profiles: ITfInputProcessorProfiles =
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        let mgr: ITfInputProcessorProfileMgr = profiles.cast()?;
-        let mut actual = TF_INPUTPROCESSORPROFILE::default();
-        mgr.GetProfile(
-            TF_PROFILETYPE_INPUTPROCESSOR,
-            LANG,
-            &SERVICE,
-            &PROFILE,
-            Default::default(),
-            &mut actual,
-        )?;
-        if actual.clsid != SERVICE || actual.guidProfile != PROFILE || actual.langid != LANG {
-            return Err(REGDB_E_CLASSNOTREG.into());
-        }
+        // A previously uninstalled TIP can be disabled in the original user's
+        // profile. Install this exact TIP before asking TSF to resolve it.
         let lib = LoadLibraryExW(w!("input.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let result = (|| {
             let ptr =
@@ -112,18 +117,22 @@ pub fn switcher(enable: bool) -> Result<()> {
             );
             if !update(id, u32::from(!enable)).as_bool() {
                 return Err(Error::new(
-                    E_FAIL,
-                    "Windows rejected the 7arf input profile update",
+                    HRESULT(0x8004a712u32 as i32),
+                    "InstallLayoutOrTip rejected the 7arf input profile update",
                 ));
             }
             let applied = profiles
                 .EnableLanguageProfile(&SERVICE, LANG, &PROFILE, enable)
                 .and_then(|_| profiles.IsEnabledLanguageProfile(&SERVICE, LANG, &PROFILE));
+            let applied = step("EnableLanguageProfile / IsEnabledLanguageProfile", applied);
             if !matches!(applied, Ok(v) if v.as_bool() == enable) {
                 let _ = update(id, u32::from(enable));
-                return Err(applied
-                    .err()
-                    .unwrap_or_else(|| Error::new(E_FAIL, "Profile state mismatch")));
+                return Err(applied.err().unwrap_or_else(|| {
+                    Error::new(
+                        HRESULT(0x8004a713u32 as i32),
+                        "IsEnabledLanguageProfile mismatch",
+                    )
+                }));
             }
             Ok(())
         })();
@@ -144,8 +153,8 @@ fn view(bits: u32) -> REG_SAM_FLAGS {
     }
 }
 
-fn dll(bits: u32) -> String {
-    format!(r"{DIR}\sevenarf{bits}-{DLL_VER}.dll")
+pub fn dll(bits: u32) -> Result<std::path::PathBuf> {
+    Ok(install_dir()?.join(format!("sevenarf{bits}-{DLL_VER}.dll")))
 }
 
 pub fn missing() -> Result<Vec<u32>> {
@@ -167,7 +176,7 @@ pub fn missing() -> Result<Vec<u32>> {
             code.ok()?;
             RegCloseKey(clsid).ok()?;
             for (name, expected) in [
-                (PCWSTR::null(), dll(bits)),
+                (PCWSTR::null(), dll(bits)?.to_string_lossy().into_owned()),
                 (w!("ThreadingModel"), "Apartment".into()),
             ] {
                 let mut data = [0u16; 512];
@@ -215,7 +224,24 @@ pub fn languages() -> Result<Vec<usize>> {
 /// engine and Windows TSF profile service are ready. Requires NO Maren and NO
 /// pre-installed Arabic language pack.
 pub fn preflight() -> Result<()> {
+    step("Embedded engine", check_engine(false))?;
+    unsafe {
+        let _: ITfInputProcessorProfiles = step(
+            "CoCreateInstance(InputProcessorProfiles)",
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER),
+        )?;
+    }
+    Ok(())
+}
+
+fn check_engine(installed: bool) -> Result<()> {
     let engine = crate::Engine::connect()?;
+    if installed && !engine.stats().loaded_from_disk {
+        return Err(Error::new(
+            HRESULT(0x8004a714u32 as i32),
+            "Missing installed dictionary",
+        ));
+    }
     let sample = engine.query("ezayak")?;
     if sample.first().map(String::as_str) != Some("إزيك") {
         return Err(Error::new(
@@ -223,11 +249,16 @@ pub fn preflight() -> Result<()> {
             "Built-in 7arf transliteration engine self-check failed",
         ));
     }
-    unsafe {
-        let _: ITfInputProcessorProfiles =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-    }
     Ok(())
+}
+
+/// Run inside the loaded DLL so a healthy probe cannot mask a broken DLL.
+#[unsafe(no_mangle)]
+pub extern "C" fn SevenarfCheckEngine() -> HRESULT {
+    match check_engine(true) {
+        Ok(()) => S_OK,
+        Err(err) => err.code(),
+    }
 }
 
 /// Uses Windows Restart Manager (`rstrtmgr.dll`) read-only to report any processes
@@ -269,8 +300,7 @@ pub fn check_file_locks(paths: &[&Path]) -> Vec<String> {
     }
 
     unsafe {
-        let Ok(lib) = LoadLibraryExW(w!("rstrtmgr.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-        else {
+        let Ok(lib) = LoadLibraryExW(w!("rstrtmgr.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return vec![];
         };
         let result = (|| -> Vec<String> {
@@ -316,12 +346,7 @@ pub fn check_file_locks(paths: &[&Path]) -> Vec<String> {
             let wide_paths: Vec<Vec<u16>> = paths
                 .iter()
                 .filter(|p| p.exists())
-                .map(|p| {
-                    p.to_string_lossy()
-                        .encode_utf16()
-                        .chain(Some(0))
-                        .collect()
-                })
+                .map(|p| p.to_string_lossy().encode_utf16().chain(Some(0)).collect())
                 .collect();
             let ptrs: Vec<*const u16> = wide_paths.iter().map(|v| v.as_ptr()).collect();
 
@@ -382,7 +407,7 @@ pub fn check_file_locks(paths: &[&Path]) -> Vec<String> {
 
 pub fn activation() -> Result<()> {
     for bits in [64, 32] {
-        let mut process = Command::new(Path::new(DIR).join(format!("probe{bits}.exe")))
+        let mut process = Command::new(install_dir()?.join(format!("probe{bits}.exe")))
             .creation_flags(0x08000000)
             .spawn()?;
         let start = Instant::now();
@@ -432,7 +457,7 @@ pub fn repair() -> Result<()> {
         let mut created = vec![];
         let result = (|| {
             for &bits in &plan {
-                if !Path::new(&dll(bits)).is_file() {
+                if !dll(bits)?.is_file() {
                     return Err(Error::new(E_FAIL, "Reinstall 7arf to restore missing DLLs"));
                 }
                 let mut key = HKEY::default();
@@ -456,7 +481,7 @@ pub fn repair() -> Result<()> {
                 created.push(bits);
                 let written = (|| {
                     for (name, value) in [
-                        (PCWSTR::null(), dll(bits)),
+                        (PCWSTR::null(), dll(bits)?.to_string_lossy().into_owned()),
                         (w!("ThreadingModel"), "Apartment".into()),
                     ] {
                         let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();

@@ -540,10 +540,11 @@ pub fn execute_repair(h: HWND, plan: &[u32]) -> Result<String> {
         activation()?;
     } else {
         unsafe {
+            let helper = HSTRING::from(install_dir()?.join("profile-trial.exe").as_os_str());
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
                 hwnd: h,
-                lpFile: w!(r"C:\Program Files\7arf\profile-trial.exe"),
+                lpFile: PCWSTR(helper.as_ptr()),
                 lpVerb: w!("runas"),
                 lpParameters: w!("repair"),
                 fMask: SEE_MASK_NOCLOSEPROCESS,

@@ -17,7 +17,7 @@ VersionInfoCompany=I.Y. (Nin9sKi)
 VersionInfoProductName=7arf
 VersionInfoDescription=7arf Setup — Standalone Franco-Arabic Input
 VersionInfoCopyright=Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved.
-VersionInfoOriginalFileName=7arf-Setup-{#Version}.exe
+VersionInfoOriginalFileName=7arf-Setup.exe
 LicenseFile=..\LICENSE
 DefaultDirName={autopf}\7arf
 DefaultGroupName=7arf
@@ -28,13 +28,9 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-#ifdef RollbackTest
-OutputDir=..\target
-OutputBaseFilename=7arf-rollback-test
-#else
 OutputDir=..\dist
-OutputBaseFilename=7arf-Setup-{#Version}
-#endif
+OutputBaseFilename=7arf-Setup
+
 SetupIconFile=..\assets\7arf.ico
 UninstallDisplayIcon={app}\7arf.exe
 UninstallDisplayName=7arf
@@ -45,6 +41,7 @@ CloseApplications=no
 RestartApplications=no
 RestartIfNeededByRun=no
 SetupLogging=yes
+UninstallLogging=yes
 #ifdef Sign
 SignTool=sevenarf
 SignedUninstaller=yes
@@ -74,19 +71,18 @@ Root: HKLM64; Subkey: "Software\Classes\CLSID\{{DBCC6B67-30A1-4F02-805B-9CEBB039
 Root: HKLM32; Subkey: "Software\Classes\CLSID\{{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\{#Dll32}"; Flags: uninsdeletekey
 Root: HKLM32; Subkey: "Software\Classes\CLSID\{{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "7arf"; Flags: dontcreatekey uninsdeletevalue
-[Run]
-Filename: "{app}\7arf.exe"; Description: "Open 7arf"; Flags: postinstall nowait skipifsilent runasoriginaluser
 [Code]
 const
   ClassKey = '{#Key}';
   TipKey = 'Software\Microsoft\CTF\TIP\{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}';
   MOVEFILE_DELAY_UNTIL_REBOOT = $4;
+  ProfileLookupFailed = -2147178730; { 0x8004A716, GetProfile returned E_FAIL }
 var
   Existing, Created, Staged, Listed: Boolean;
   StagedCount: Integer;
-  Names: array[0..5] of String;
-  BackedUp: array[0..5] of Boolean;
-  MovedAside: array[0..5] of String;
+  Names: array[0..7] of String;
+  BackedUp: array[0..7] of Boolean;
+  MovedAside: array[0..7] of String;
   PrevDll64, PrevDll32: String;
   LockedNotice: String;
 
@@ -100,11 +96,27 @@ function RunTool(Path, Params: String; UserMode: Boolean): Integer;
 var
   Started: Boolean;
   Code: Integer;
+  Report, Args: String;
+  Detail: AnsiString;
 begin
+  Args := Params;
   if UserMode then
-    Started := ExecAsOriginalUser(Path,Params,ExtractFileDir(Path),SW_HIDE,ewWaitUntilTerminated,Code)
+    Report := AddBackslash(GetEnv('TEMP')) + '7arf-' + ExtractFileName(ExpandConstant('{tmp}')) + '-' + IntToStr(GetTickCount) + '.log'
+  else begin
+    Report := ExpandConstant('{tmp}\7arf-helper.log');
+    DeleteFile(Report);
+  end;
+  if Params <> '--exit' then
+    Args := Trim(Params + ' --log "' + Report + '"');
+  Log(Format('7arf launching %s %s originalUser=%d',[Path,Params,Ord(UserMode)]));
+  if UserMode then
+    Started := ExecAsOriginalUser(Path,Args,ExtractFileDir(Path),SW_HIDE,ewWaitUntilTerminated,Code)
   else
-    Started := Exec(Path,Params,ExtractFileDir(Path),SW_HIDE,ewWaitUntilTerminated,Code);
+    Started := Exec(Path,Args,ExtractFileDir(Path),SW_HIDE,ewWaitUntilTerminated,Code);
+  if LoadStringFromFile(Report, Detail) then begin
+    Log('7arf helper: ' + Trim(String(Detail)));
+    if not UserMode then DeleteFile(Report);
+  end;
   Log(Format('7arf %s %s started=%d code=%.8x',[ExtractFileName(Path),Params,Ord(Started),Code]));
   if not Started and (Code=0) then Code := -1;
   Result := Code;
@@ -229,16 +241,29 @@ begin
   end;
 end;
 
+function VerifyUserProfile(Bits: String): Integer;
+var
+  Attempt: Integer;
+begin
+  { A new process gets a fresh TSF profile manager if the user's cache is stale. }
+  for Attempt := 1 to 5 do begin
+    Result := RunTool(ExpandConstant('{app}\probe')+Bits+'.exe','',True);
+    if (Result <> ProfileLookupFailed) or (Attempt = 5) then Exit;
+    Log('7arf waiting for Windows to refresh the user profile');
+    Sleep(150 * Attempt);
+  end;
+end;
+
 function CheckStagedService: String; forward;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code, WaitTry: Integer;
-  AppExe, HelperExe: String;
+  AppExe: String;
 begin
   NeedsRestart := False;
   Result := '';
-  if CompareText(ExpandConstant('{app}'),'C:\Program Files\7arf')<>0 then begin
-    Result := 'This build requires C:\Program Files\7arf.'; Exit;
+  if CompareText(ExpandConstant('{app}'),ExpandConstant('{autopf}\7arf'))<>0 then begin
+    Result := 'Please use the default 7arf installation folder.'; Exit;
   end;
   AppExe := ExpandConstant('{app}\7arf.exe');
   if FileExists(AppExe) then begin
@@ -247,11 +272,6 @@ begin
       if not InUse(AppExe) then Break;
       Sleep(100);
     end;
-  end;
-  HelperExe := ExpandConstant('{app}\profile-trial.exe');
-  if FileExists(HelperExe) then begin
-    RunTool(HelperExe, 'deactivate', True);
-    Sleep(150);
   end;
   Existing := RegKeyExists(HKLM64,TipKey);
   PrevDll64 := '';
@@ -309,13 +329,14 @@ begin
       DeleteFile(Dest);
       RenameFile(MovedAside[I], Dest);
     end else if BackedUp[I] then begin
-      FileCopy(ExpandConstant('{tmp}\old-')+Names[I],Dest,False);
+      if not FileCopy(ExpandConstant('{tmp}\old-')+ExtractFileName(Names[I]),Dest,False) then
+        Log('7arf restore failed: ' + Names[I]);
     end else if FileExists(Dest) then begin
       DeleteFile(Dest);
     end;
   end;
   if not Existing then begin
-    DelTree(ExpandConstant('{app}\data'), True, True, True);
+    RemoveDir(ExpandConstant('{app}\data'));
     RemoveDir(ExpandConstant('{app}'));
   end;
   Staged := False;
@@ -325,7 +346,7 @@ end;
 function CheckStagedService: String;
 var
   Code, I: Integer;
-  Stage, Dest, Aside, DataDir: String;
+  Stage, Dest, Aside, DataDir, SourceFile, RegVerb: String;
 begin
   Result := '';
   Names[0] := 'profile-trial.exe';
@@ -334,37 +355,40 @@ begin
   Names[3] := 'probe64.exe';
   Names[4] := 'probe32.exe';
   Names[5] := '7arf.exe';
+  Names[6] := 'data\lexicon.tsv';
+  Names[7] := 'data\bigrams.tsv';
   if not DirExists(ExpandConstant('{app}')) and not CreateDir(ExpandConstant('{app}')) then begin
     Result := 'Cannot create 7arf directory.'; Exit;
   end;
   DataDir := ExpandConstant('{app}\data');
-  if not DirExists(DataDir) then CreateDir(DataDir);
-  ExtractTemporaryFile('lexicon.tsv');
-  ExtractTemporaryFile('bigrams.tsv');
-  FileCopy(ExpandConstant('{tmp}\lexicon.tsv'), DataDir + '\lexicon.tsv', False);
-  FileCopy(ExpandConstant('{tmp}\bigrams.tsv'), DataDir + '\bigrams.tsv', False);
-
+  if not DirExists(DataDir) and not CreateDir(DataDir) then begin
+    Result := 'Cannot create the 7arf data folder.'; Exit;
+  end;
   Staged := True;
   StagedCount := 0;
   try
-  for I := 0 to 5 do begin
+  for I := 0 to 7 do begin
     BackedUp[I] := False;
     MovedAside[I] := '';
     Dest := ExpandConstant('{app}\')+Names[I];
-    if I>0 then ExtractTemporaryFile(Names[I]);
+    if I>0 then ExtractTemporaryFile(ExtractFileName(Names[I]));
+    SourceFile := ExpandConstant('{tmp}\') + ExtractFileName(Names[I]);
     if FileExists(Dest) then begin
       if InUse(Dest) then begin
         Aside := Format('%s.prev.%u', [Dest, GetTickCount + I]);
         if not RenameFile(Dest, Aside) then RaiseException('Cannot move in-use file aside: '+Dest);
         MovedAside[I] := Aside;
       end else begin
-        if not FileCopy(Dest,ExpandConstant('{tmp}\old-')+Names[I],True) then
+        if not FileCopy(Dest,ExpandConstant('{tmp}\old-')+ExtractFileName(Names[I]),False) then
           RaiseException('Cannot back up '+Dest);
         BackedUp[I] := True;
       end;
     end;
     StagedCount := I+1;
-    if not FileCopy(ExpandConstant('{tmp}\')+Names[I],Dest,False) then RaiseException('Cannot stage '+Dest);
+    if not FileCopy(SourceFile,Dest,False) then RaiseException('Cannot stage '+Dest);
+    if GetSHA256OfFile(SourceFile) <> GetSHA256OfFile(Dest) then
+      RaiseException('Package verification failed for ' + Names[I]);
+    Log('7arf verified ' + Names[I] + ' SHA256=' + GetSHA256OfFile(Dest));
   end;
   if not RegWriteStringValue(HKLM64,ClassKey+'\InprocServer32','',ExpandConstant('{app}\{#Dll64}')) or
      not RegWriteStringValue(HKLM64,ClassKey+'\InprocServer32','ThreadingModel','Apartment') or
@@ -372,26 +396,28 @@ begin
      not RegWriteStringValue(HKLM32,ClassKey+'\InprocServer32','ThreadingModel','Apartment') then
     RaiseException('Cannot write 7arf COM registration.');
   Stage := '7arf TSF profile registration';
-  Code := Profile('register');
+  RegVerb := 'register';
+  if Existing then RegVerb := 'register --upgrade';
+  Code := Profile(RegVerb);
   Created := (Code=0) and not Existing;
-#ifdef RollbackTest
-  if Code=0 then begin Stage := 'forced rollback test'; Code := 12345; end;
-#endif
   if Code=0 then begin
-    Stage := '64-bit standalone activation and typing';
-    Code := RunTool(ExpandConstant('{app}\probe64.exe'),'',True);
-  end;
-  if Code=0 then begin
-    Stage := '32-bit standalone activation and typing';
-    Code := RunTool(ExpandConstant('{app}\probe32.exe'),'',True);
-  end;
-  if (Code=0) and not Existing then begin
     Stage := 'Windows input switcher entry';
     Code := RunTool(ExpandConstant('{app}\profile-trial.exe'),'enable',True);
-    Listed := Code=0;
+    Listed := (Code=0) and not Existing;
+  end;
+  if Code=0 then begin
+    Stage := '64-bit COM, TSF, user profile and engine verification';
+    Code := VerifyUserProfile('64');
+  end;
+  if Code=0 then begin
+    Stage := '32-bit COM, TSF, user profile and engine verification';
+    Code := VerifyUserProfile('32');
   end;
   if Code<>0 then begin
-    Result := Format('7arf failed during %s (0x%.8x). Setup cannot continue.',[Stage,Code]);
+    if Code = ProfileLookupFailed then
+      Result := Format('Windows could not resolve the 7arf profile during %s (GetProfile 0x80004005). Setup cannot continue.',[Stage])
+    else
+      Result := Format('7arf failed during %s (0x%.8x). Setup cannot continue.',[Stage,Code]);
   end;
   except
     Result := GetExceptionMessage;
@@ -440,7 +466,7 @@ end;
 procedure CurUninstallStepChanged(Step:TUninstallStep);
 var
   Code, WaitTry: Integer;
-  AppExe, HelperExe, UserDataDir: String;
+  AppExe, UserDataDir: String;
 begin
   if Step=usUninstall then begin
     AppExe := ExpandConstant('{app}\7arf.exe');
@@ -450,12 +476,6 @@ begin
         if not InUse(AppExe) then Break;
         Sleep(100);
       end;
-    end;
-    HelperExe := ExpandConstant('{app}\profile-trial.exe');
-    if FileExists(HelperExe) then begin
-      { Switch active desktop session off 7arf first so COM can unload the DLL cleanly. }
-      RunTool(HelperExe,'deactivate',False);
-      Sleep(200);
     end;
     if RegKeyExists(HKLM64,TipKey) then begin
       Code := Profile('disable');
@@ -468,7 +488,7 @@ begin
     CleanupOldDlls('', '', True);
   end else if Step=usPostUninstall then begin
     CleanupOldDlls('', '', False);
-    DelTree(ExpandConstant('{app}\data'), True, True, True);
+    RemoveDir(ExpandConstant('{app}\data'));
     RemoveDir(ExpandConstant('{app}'));
     if not UninstallSilent then begin
       if MsgBox('Also remove your personal 7arf settings, custom vocabulary, and learned choices?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin

@@ -1,13 +1,16 @@
-//! Headless verification of 7arf's registered COM TSF DLL, Windows TSF profile &
-//! category registration, standalone Arabizi transliteration, and Enter/Space key
-//! handling. Creates ZERO visible windows, never steals focus, and works offline
-//! on Windows 10/11 without Maren or a pre-installed Arabic language pack.
+//! Verify the installed COM server, registration, TSF lifecycle and dictionary.
+//! No keyboard switching, text controls, foreground windows or user input.
 
 #![windows_subsystem = "windows"]
 
+use sevenarf::maintenance::{dll, missing, run_helper, step};
 use sevenarf::tsf::{LANG, PROFILE, SERVICE, verify_tip_headless};
 use windows::{
-    Win32::{Foundation::*, System::Com::*, UI::TextServices::*},
+    Win32::{
+        Foundation::*,
+        System::{Com::*, LibraryLoader::*},
+        UI::TextServices::*,
+    },
     core::*,
 };
 
@@ -18,42 +21,22 @@ const REQUIRED_CATEGORIES: &[GUID] = &[
 ];
 
 fn main() {
-    let result = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .and_then(|_| {
-                let hr = run();
-                CoUninitialize();
-                hr
-            })
-    };
-    if let Err(e) = result {
-        eprintln!("{}-bit registered TSF probe: {e}", usize::BITS);
-        std::process::exit(e.code().0)
-    }
+    run_helper(run);
 }
 
 unsafe fn verify_categories() -> Result<()> {
     let categories: ITfCategoryMgr =
         unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
-    let enum_cats = unsafe { categories.EnumCategoriesInItem(&SERVICE)? };
-    let mut found = Vec::new();
-    let mut buf = [GUID::zeroed(); 16];
-    loop {
-        let mut fetched = 0u32;
-        let hr = unsafe { enum_cats.Next(&mut buf, Some(&mut fetched)) };
-        for g in &buf[..fetched as usize] {
-            found.push(*g);
-        }
-        if hr != S_OK || fetched == 0 {
-            break;
-        }
-    }
+    // A single-element list makes the result an exact membership check.
     for required in REQUIRED_CATEGORIES {
-        if !found.contains(required) {
+        let mut actual = GUID::zeroed();
+        step(&format!("FindClosestCategory({required:?})"), unsafe {
+            categories.FindClosestCategory(&SERVICE, &mut actual, &[required])
+        })?;
+        if actual != *required {
             return Err(Error::new(
                 HRESULT(0x8004a709u32 as i32),
-                "Required 7arf TSF category is missing",
+                format!("Missing TSF category {required:?}"),
             ));
         }
     }
@@ -62,22 +45,55 @@ unsafe fn verify_categories() -> Result<()> {
 
 fn run() -> Result<()> {
     unsafe {
-        // 1. Instantiate the registered 32-bit or 64-bit TSF DLL through Windows COM.
-        let tip: ITfTextInputProcessorEx =
-            CoCreateInstance(&SERVICE, None, CLSCTX_INPROC_SERVER)?;
-
-        // 2. Verify Windows TSF profile and category registration.
-        let profiles: ITfInputProcessorProfileMgr =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        let mut registered = TF_INPUTPROCESSORPROFILE::default();
-        profiles.GetProfile(
-            TF_PROFILETYPE_INPUTPROCESSOR,
-            LANG,
-            &SERVICE,
-            &PROFILE,
-            Default::default(),
-            &mut registered,
+        if !step("HKLM InprocServer32 and ThreadingModel", missing())?.is_empty() {
+            return Err(Error::new(REGDB_E_CLASSNOTREG, "Missing COM registry view"));
+        }
+        let expected = dll(usize::BITS)?;
+        let tip: ITfTextInputProcessorEx = step(
+            "CoCreateInstance(7arf)",
+            CoCreateInstance(&SERVICE, None, CLSCTX_INPROC_SERVER),
         )?;
+        let module = step(
+            "GetModuleHandleW(registered DLL)",
+            GetModuleHandleW(&HSTRING::from(expected.as_os_str())),
+        )?;
+        let entry = GetProcAddress(module, s!("SevenarfCheckEngine")).ok_or_else(|| {
+            Error::new(
+                HRESULT::from_win32(127),
+                "SevenarfCheckEngine export missing",
+            )
+        })?;
+        let check: unsafe extern "C" fn() -> HRESULT = std::mem::transmute(entry);
+        step("Installed DLL engine check", check().ok())?;
+
+        let profiles: ITfInputProcessorProfileMgr = step(
+            "CoCreateInstance(InputProcessorProfiles)",
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER),
+        )?;
+        let mut registered = TF_INPUTPROCESSORPROFILE::default();
+        step(
+            "GetProfile",
+            profiles.GetProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                LANG,
+                &SERVICE,
+                &PROFILE,
+                Default::default(),
+                &mut registered,
+            ),
+        )
+        .map_err(|err| {
+            // Retain the original HRESULT in the log. Only this specific
+            // lookup can be retried with a fresh TSF manager during setup.
+            if err.code() == E_FAIL {
+                Error::new(
+                    HRESULT(0x8004a716u32 as i32),
+                    "GetProfile returned 0x80004005",
+                )
+            } else {
+                err
+            }
+        })?;
         if registered.clsid != SERVICE
             || registered.guidProfile != PROFILE
             || registered.langid != LANG
@@ -87,9 +103,22 @@ fn run() -> Result<()> {
                 "Registered TSF profile differs from 7arf",
             ));
         }
-        verify_categories()?;
+        step("TSF categories", verify_categories())?;
+        {
+            let state: ITfInputProcessorProfiles = profiles.cast()?;
+            if !step(
+                "IsEnabledLanguageProfile",
+                state.IsEnabledLanguageProfile(&SERVICE, LANG, &PROFILE),
+            )?
+            .as_bool()
+            {
+                return Err(Error::new(
+                    HRESULT(0x8004a715u32 as i32),
+                    "7arf is disabled for this user",
+                ));
+            }
+        }
 
-        // 3. Exercise real ActivateEx + hidden RichEdit TSF typing + Enter/Space handling.
-        verify_tip_headless(&tip)
+        step("TSF activation", verify_tip_headless(&tip))
     }
 }

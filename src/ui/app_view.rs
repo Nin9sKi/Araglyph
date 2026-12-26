@@ -997,7 +997,7 @@ impl SevenArfApp {
         };
 
         let question = if plan.is_empty() {
-            "Both 32-bit and 64-bit COM registrations are intact. Run both activation and typing verification probes without making system changes?".to_owned()
+            "Both 32-bit and 64-bit COM registrations are intact. Verify activation and the installed engine for both architectures without making system changes?".to_owned()
         } else {
             format!(
                 "Restore missing 7arf COM registration for {plan:?}-bit applications and verify activation? Windows will request administrator permission."

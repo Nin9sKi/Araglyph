@@ -4,7 +4,7 @@ $env:RUSTUP_TOOLCHAIN='stable-x86_64-pc-windows-gnu'
 $env:CARGO_HOME=Join-Path $root 'target\cargo-home'
 $bin = Get-ChildItem -Path "$env:USERPROFILE\AppData\Local\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT_*\*\bin" -Directory | Sort-Object Name | Select-Object -Last 1
 if (!$bin) {throw 'LLVM-MinGW UCRT required'}
-$sysroot = if (Get-Command rtk -ErrorAction SilentlyContinue) { & rtk bypass rustc --print sysroot } else { & rustc --print sysroot }
+$sysroot = & rustc --print sysroot
 $hostTools = "$sysroot\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
 # Keep LLVM-MinGW before rustc self-contained tools so llvm-dlltool handles windows-sys import libs cleanly.
 $env:PATH="$($bin.FullName);$hostTools;$env:PATH"
@@ -22,7 +22,8 @@ $fxcShim = Join-Path $root 'target\fxc_shim.exe'
 $fxcSrc = Join-Path $root 'tools\fxc_shim.rs'
 if ((Test-Path $fxcSrc) -and (!(Test-Path $fxcShim) -or (Get-Item $fxcSrc).LastWriteTime -gt (Get-Item $fxcShim).LastWriteTime)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $fxcShim) | Out-Null
-    & rustc --target $x64 -C linker=x86_64-w64-mingw32-clang.exe -O $fxcSrc -o $fxcShim
+    $shaderArgs = @('--target', $x64, '-C', 'linker=x86_64-w64-mingw32-clang.exe', '-O', $fxcSrc, '-o', $fxcShim)
+    & rustc @shaderArgs
     if ($LASTEXITCODE) { throw 'Failed to compile fxc_shim.exe' }
 }
 if (Test-Path $fxcShim) {

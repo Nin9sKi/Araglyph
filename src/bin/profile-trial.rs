@@ -5,6 +5,7 @@
 
 #![windows_subsystem = "windows"]
 
+use sevenarf::maintenance::step;
 use sevenarf::tsf::{LANG, PROFILE, SERVICE};
 use std::path::PathBuf;
 use windows::{
@@ -18,28 +19,14 @@ const CATEGORIES: &[GUID] = &[
     GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
 ];
 
-fn main() -> std::process::ExitCode {
-    let result = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .and_then(|_| {
-                let result = profile();
-                CoUninitialize();
-                result
-            })
-    };
-    if let Err(e) = result {
-        eprintln!("7arf TSF helper failed: {e}");
-        std::process::exit(e.code().0)
-    }
-    std::process::ExitCode::SUCCESS
+fn main() {
+    sevenarf::maintenance::run_helper(profile);
 }
 
 fn profile() -> Result<()> {
     let mode = std::env::args().nth(1);
     match mode.as_deref() {
         Some("preflight") => return sevenarf::maintenance::preflight(),
-        Some("deactivate") => return sevenarf::maintenance::deactivate_session(),
         Some("enable") => return sevenarf::maintenance::switcher(true),
         Some("disable") => return sevenarf::maintenance::switcher(false),
         Some("check-locks") => {
@@ -73,10 +60,7 @@ fn profile() -> Result<()> {
 
     let exe = std::env::current_exe()?;
     let directory = exe.parent().ok_or(E_FAIL)?;
-    if (directory != std::path::Path::new(r"C:\Program Files\7arf-TSF-Trial")
-        && directory != std::path::Path::new(r"C:\Program Files\7arf"))
-        || !cfg!(target_pointer_width = "64")
-    {
+    if directory != sevenarf::maintenance::install_dir()? || !cfg!(target_pointer_width = "64") {
         return Err(E_ACCESSDENIED.into());
     }
 
@@ -87,9 +71,7 @@ fn profile() -> Result<()> {
             CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
         let old: ITfInputProcessorProfiles = mgr.cast()?;
         match mode.as_deref() {
-            Some("repair") if directory == std::path::Path::new(sevenarf::maintenance::DIR) => {
-                sevenarf::maintenance::repair()
-            }
+            Some("repair") => sevenarf::maintenance::repair(),
             Some("register") => {
                 let name: Vec<u16> = "7arf".encode_utf16().collect();
                 let path: Vec<u16> = directory
@@ -97,40 +79,52 @@ fn profile() -> Result<()> {
                     .to_string_lossy()
                     .encode_utf16()
                     .collect();
-                mgr.RegisterProfile(
-                    &SERVICE,
-                    LANG,
-                    &PROFILE,
-                    &name,
-                    &path,
-                    0,
-                    Default::default(),
-                    0,
-                    true,
-                    0,
+                step(
+                    "RegisterProfile",
+                    mgr.RegisterProfile(
+                        &SERVICE,
+                        LANG,
+                        &PROFILE,
+                        &name,
+                        &path,
+                        0,
+                        Default::default(),
+                        0,
+                        true,
+                        0,
+                    ),
                 )?;
                 let result = (|| {
                     for cat in CATEGORIES {
-                        categories.RegisterCategory(&SERVICE, cat, &SERVICE)?;
+                        step(
+                            &format!("RegisterCategory({cat:?})"),
+                            categories.RegisterCategory(&SERVICE, cat, &SERVICE),
+                        )?;
                     }
                     let mut actual = TF_INPUTPROCESSORPROFILE::default();
-                    mgr.GetProfile(
-                        TF_PROFILETYPE_INPUTPROCESSOR,
-                        LANG,
-                        &SERVICE,
-                        &PROFILE,
-                        Default::default(),
-                        &mut actual,
+                    step(
+                        "GetProfile after registration",
+                        mgr.GetProfile(
+                            TF_PROFILETYPE_INPUTPROCESSOR,
+                            LANG,
+                            &SERVICE,
+                            &PROFILE,
+                            Default::default(),
+                            &mut actual,
+                        ),
                     )?;
                     if actual.clsid != SERVICE
                         || actual.guidProfile != PROFILE
                         || actual.langid != LANG
                     {
-                        return Err(E_FAIL.into());
+                        return Err(Error::new(
+                            HRESULT(0x8004a701u32 as i32),
+                            "Registered profile identity mismatch",
+                        ));
                     }
                     Ok(())
                 })();
-                if result.is_err() {
+                if result.is_err() && std::env::args().nth(2).as_deref() != Some("--upgrade") {
                     for cat in CATEGORIES {
                         let _ = categories.UnregisterCategory(&SERVICE, cat, &SERVICE);
                     }
@@ -140,13 +134,12 @@ fn profile() -> Result<()> {
                 result
             }
             Some("unregister") => {
-                let _ = sevenarf::maintenance::deactivate_session();
                 for cat in CATEGORIES {
                     let _ = categories.UnregisterCategory(&SERVICE, cat, &SERVICE);
                 }
                 let prof = mgr.UnregisterProfile(&SERVICE, LANG, &PROFILE, 0);
                 let svc = old.Unregister(&SERVICE);
-                prof.or(svc)
+                step("UnregisterProfile / Unregister", prof.or(svc))
             }
             _ => Err(E_INVALIDARG.into()),
         }

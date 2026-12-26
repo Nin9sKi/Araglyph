@@ -20,7 +20,10 @@ use windows::{
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
-            Input::KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::{
+                Ime::*,
+                KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            },
             TextServices::*,
             WindowsAndMessaging::*,
         },
@@ -78,20 +81,24 @@ impl Popup {
         rx: Receiver<Vec<String>>,
         choose: impl Fn(usize) + 'static,
     ) -> Self {
-        let owner = unsafe { GetFocus() };
-        let pos = position(ctx, ec, owner);
+        let owner = editor_window(ctx).unwrap_or_default();
+        let pos = if owner.is_invalid() {
+            None
+        } else {
+            position(ctx, ec, owner)
+        };
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
         let size = crate::config::number("CandidateSize", 16).clamp(14, 36) as i32;
         let pick_mode = crate::config::number("PickMode", 0);
         let page_size = crate::config::candidate_count() as usize;
-        let width_logical = if pick_mode == 1 { 244 } else { 228 };
+        let width_logical = (if pick_mode == 1 { 208 } else { 192 }) + (size - 16).max(0) * 4;
         let menu = Rc::new(Menu {
             hwnd: Cell::default(),
             origin: pos.unwrap_or_default(),
             owner,
             raw_text: raw_text.to_owned(),
-            row: (size + 16) * dpi / 96,
-            footer_h: (30 * dpi / 96).max(26),
+            row: (size + 11) * dpi / 96,
+            footer_h: (26 * dpi / 96).max(24),
             div_h: (7 * dpi / 96).max(5),
             pad: (6 * dpi / 96).max(4),
             width: width_logical * dpi / 96,
@@ -111,7 +118,12 @@ impl Popup {
             && crate::config::number("Candidates", 1) != 0
             && unsafe { IsWindowVisible(owner).as_bool() }
         {
-            let _ = create(&menu);
+            if let Err(error) = create(&menu) {
+                crate::config::status("Menu", error.code());
+            } else {
+                // Some hosts coalesce low-priority timer events while typing.
+                menu.poll();
+            }
         }
         Self(menu)
     }
@@ -155,9 +167,113 @@ impl Drop for Popup {
     }
 }
 
+// Hosted editors can focus a hidden child or a different child from the
+// TSF view. Keep all placement within the active top-level editor window.
+pub(crate) fn editor_window(ctx: &ITfContext) -> Option<HWND> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() || IsIconic(foreground).as_bool() {
+            return None;
+        }
+        let view = ctx
+            .GetActiveView()
+            .and_then(|v| v.GetWnd())
+            .unwrap_or_default();
+        let focus = GetFocus();
+        if GetWindowThreadProcessId(foreground, None)
+            == windows::Win32::System::Threading::GetCurrentThreadId()
+            && IsWindowVisible(foreground).as_bool()
+            && (!focus.is_invalid() || !view.is_invalid())
+        {
+            return Some(foreground);
+        }
+        for hwnd in [view, focus] {
+            if hwnd.is_invalid()
+                || GetWindowThreadProcessId(hwnd, None)
+                    != windows::Win32::System::Threading::GetCurrentThreadId()
+            {
+                continue;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if root == foreground && IsWindowVisible(root).as_bool() {
+                return Some(root);
+            }
+        }
+        None
+    }
+}
+
+// IMM hosts often supply candidate coordinates even when GetTextExt
+// reports no layout. Read their client point without changing the IME.
+pub(crate) fn ime_point(hwnd: HWND) -> Option<POINT> {
+    unsafe {
+        if hwnd.is_invalid()
+            || GetWindowThreadProcessId(hwnd, None)
+                != windows::Win32::System::Threading::GetCurrentThreadId()
+        {
+            return None;
+        }
+        let imc = ImmGetContext(hwnd);
+        if imc.is_invalid() {
+            return None;
+        }
+        let mut candidate = CANDIDATEFORM::default();
+        let mut composition = COMPOSITIONFORM::default();
+        let point = if ImmGetCandidateWindow(imc, 0, &mut candidate).as_bool()
+            && candidate.dwStyle & (CFS_CANDIDATEPOS | CFS_EXCLUDE) != 0
+        {
+            Some(candidate.ptCurrentPos)
+        } else if ImmGetCompositionWindow(imc, &mut composition).as_bool()
+            && composition.dwStyle & (CFS_POINT | CFS_FORCE_POSITION) != 0
+        {
+            Some(composition.ptCurrentPos)
+        } else {
+            None
+        };
+        let _ = ImmReleaseContext(hwnd, imc);
+        let mut p = point?;
+        let mut area = RECT::default();
+        GetClientRect(hwnd, &mut area).ok()?;
+        if p.x < 0
+            || p.y < 0
+            || p.x >= area.right
+            || p.y >= area.bottom
+            || (p.x == 0 && p.y == 0)
+            || !ClientToScreen(hwnd, &mut p).as_bool()
+        {
+            return None;
+        }
+        Some(p)
+    }
+}
+
+fn fallback_anchor(bounds: RECT, view: Option<RECT>) -> Option<RECT> {
+    let area = view
+        .and_then(|r| {
+            let area = RECT {
+                left: r.left.max(bounds.left),
+                top: r.top.max(bounds.top),
+                right: r.right.min(bounds.right),
+                bottom: r.bottom.min(bounds.bottom),
+            };
+            (area.right > area.left && area.bottom > area.top).then_some(area)
+        })
+        .unwrap_or(bounds);
+    if area.right <= area.left || area.bottom <= area.top {
+        return None;
+    }
+    let x = area.left + (area.right - area.left) / 2;
+    let y = area.bottom - ((area.bottom - area.top) / 8).clamp(1, 44);
+    Some(RECT {
+        left: x,
+        right: x + 1,
+        top: y,
+        bottom: y + 1,
+    })
+}
+
 fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
     unsafe {
-        let view = ctx.GetActiveView().ok()?;
         let mut bounds = RECT::default();
         GetWindowRect(owner, &mut bounds).ok()?;
         let valid = |r: RECT| {
@@ -171,7 +287,9 @@ fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
         };
         // Browser text stores can report no layout for an empty caret range.
         // Retry the preceding character before asking Win32 for the caret.
-        if let Ok(range) = crate::tsf::selection(ctx, ec) {
+        if let Ok(view) = ctx.GetActiveView()
+            && let Ok(range) = crate::tsf::selection(ctx, ec)
+        {
             for previous in [false, true] {
                 if previous {
                     let mut shifted = 0;
@@ -192,7 +310,9 @@ fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
                     if previous {
                         r.left = r.right;
                     }
-                    return Some(r);
+                    if valid(r) {
+                        return Some(r);
+                    }
                 }
             }
         }
@@ -223,6 +343,26 @@ fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
                 }
             }
         }
+        for hwnd in [GetFocus(), owner] {
+            if let Some(p) = ime_point(hwnd) {
+                let r = RECT {
+                    left: p.x,
+                    right: p.x + 1,
+                    top: p.y,
+                    bottom: p.y + 1,
+                };
+                if valid(r) {
+                    return Some(r);
+                }
+            }
+        }
+        let view = ctx.GetActiveView().and_then(|v| v.GetScreenExt()).ok();
+        if let Some(rect) = view
+            && rect.bottom > rect.top
+            && rect.bottom - rect.top <= 160
+        {
+            return fallback_anchor(bounds, Some(rect));
+        }
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             let r = RECT {
@@ -235,8 +375,7 @@ fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
                 return Some(r);
             }
         }
-        // No reliable coordinates. Do not cover browser chrome at (0,0).
-        None
+        fallback_anchor(bounds, view)
     }
 }
 
@@ -373,7 +512,10 @@ impl Menu {
             return;
         }
         unsafe {
-            if GetFocus() != self.owner {
+            if GetForegroundWindow() != self.owner
+                || !IsWindowVisible(self.owner).as_bool()
+                || IsIconic(self.owner).as_bool()
+            {
                 return;
             }
             let mut info = MONITORINFO {
@@ -389,7 +531,7 @@ impl Menu {
                 return;
             }
             let (x, y) = fit(self.origin, info.rcWork, self.width, total_h);
-            let _ = SetWindowPos(
+            if let Err(error) = SetWindowPos(
                 h,
                 Some(HWND_TOPMOST),
                 x,
@@ -397,7 +539,10 @@ impl Menu {
                 self.width,
                 total_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ) {
+                crate::config::status("Menu", error.code());
+                return;
+            }
             let _ = InvalidateRect(Some(h), None, false);
         }
     }
@@ -527,7 +672,14 @@ impl Menu {
                         top: row_rect.top + px(6),
                         bottom: row_rect.bottom - px(6),
                     };
-                    draw_smooth_round_rect(dc, gfx, bar, p.brand_cyan.argb(255), None, px(3) as f32);
+                    draw_smooth_round_rect(
+                        dc,
+                        gfx,
+                        bar,
+                        p.brand_cyan.argb(255),
+                        None,
+                        px(3) as f32,
+                    );
                 }
             } else if is_hovered {
                 unsafe {
@@ -593,7 +745,14 @@ impl Menu {
                         top: row_rect.top + px(5),
                         bottom: row_rect.bottom - px(5),
                     };
-                    draw_smooth_round_rect(dc, gfx, bar, p.brand_cyan.argb(255), None, px(3) as f32);
+                    draw_smooth_round_rect(
+                        dc,
+                        gfx,
+                        bar,
+                        p.brand_cyan.argb(255),
+                        None,
+                        px(3) as f32,
+                    );
                 }
             } else if is_hovered {
                 unsafe {
@@ -957,7 +1116,15 @@ unsafe fn draw_smooth_round_rect(
             let pen = CreatePen(PS_SOLID, 1, COLORREF(colorref));
             let prev_b = SelectObject(dc, brush.into());
             let prev_p = SelectObject(dc, pen.into());
-            let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, r * 2, r * 2);
+            let _ = RoundRect(
+                dc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                r * 2,
+                r * 2,
+            );
             SelectObject(dc, prev_b);
             SelectObject(dc, prev_p);
             let _ = DeleteObject(brush.into());
@@ -988,7 +1155,8 @@ unsafe fn draw_smooth_round_rect(
         }
         if let Some(stroke) = stroke_argb {
             let mut pen: *mut gp::GpPen = std::ptr::null_mut();
-            if gp::GdipCreatePen1(stroke, 1.0, gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null() {
+            if gp::GdipCreatePen1(stroke, 1.0, gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null()
+            {
                 let _ = gp::GdipDrawPath(gfx, pen, path);
                 let _ = gp::GdipDeletePen(pen);
             }
@@ -1059,6 +1227,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+#[test]
+fn missing_layout_uses_visible_editor() {
+    let window = RECT {
+        left: -1400,
+        top: 20,
+        right: -200,
+        bottom: 900,
+    };
+    let view = RECT {
+        left: -1000,
+        top: 750,
+        right: -300,
+        bottom: 850,
+    };
+    let p = fallback_anchor(window, Some(view)).unwrap();
+    assert_eq!(p.left, -650);
+    assert!((750..850).contains(&p.top));
+    let p = fallback_anchor(window, Some(RECT::default())).unwrap();
+    assert_eq!(p.left, -800);
+    assert!((20..900).contains(&p.top));
+    assert!(fallback_anchor(RECT::default(), None).is_none());
 }
 
 #[test]
@@ -1214,8 +1405,8 @@ fn popup_live_desktop_render() {
             },
             owner,
             raw_text: "ezayak".into(),
-            row: (size + 16) * dpi / 96,
-            footer_h: (30 * dpi / 96).max(26),
+            row: (size + 11) * dpi / 96,
+            footer_h: (26 * dpi / 96).max(24),
             div_h: (7 * dpi / 96).max(5),
             pad: (6 * dpi / 96).max(4),
             width: 228 * dpi / 96,

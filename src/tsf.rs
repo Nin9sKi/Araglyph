@@ -93,9 +93,47 @@ struct Word {
     text: String,
     pending: Popup,
 }
+struct Conversion {
+    context: ITfContext,
+    end: ITfRange,
+    written: String,
+    original: String,
+}
+
+impl Conversion {
+    fn restore(&self, ctx: &ITfContext, ec: u32, selection: &ITfRange) -> Result<bool> {
+        unsafe {
+            if ctx != &self.context
+                || !selection.IsEmpty(ec)?.as_bool()
+                || !selection
+                    .IsEqualEnd(ec, &self.end, TF_ANCHOR_END)?
+                    .as_bool()
+            {
+                return Ok(false);
+            }
+            // Only replace the exact UTF-16 span we just wrote. A host can
+            // change the selection or normalize content between edit sessions.
+            let units = self.written.encode_utf16().count();
+            let mut moved = 0;
+            selection.ShiftStart(ec, -(units as i32), &mut moved, std::ptr::null())?;
+            if moved != -(units as i32) {
+                return Ok(false);
+            }
+            let mut text = vec![0; units];
+            let mut n = 0;
+            selection.GetText(ec, 0, &mut text, &mut n)?;
+            if n as usize != units || !self.written.encode_utf16().eq(text) {
+                return Ok(false);
+            }
+            selection.SetText(ec, 0, &self.original.encode_utf16().collect::<Vec<_>>())?;
+            Ok(true)
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
-    undo: RefCell<Option<(ITfContext, String, String)>>,
+    undo: RefCell<Option<Conversion>>,
     prev_arabic: RefCell<Option<(ITfContext, String)>>,
     bypass: Cell<bool>,
     english: RefCell<Option<(ITfContext, Popup)>>,
@@ -214,6 +252,14 @@ fn decode(vk: usize, shift: bool, caps: bool, active: bool) -> Option<Key> {
     }
 }
 impl Service_Impl {
+    // Some hosted controls leave the event context empty. Resolve only the
+    // current TSF document, never a saved context from the previous field.
+    fn focused_context(&self) -> Option<ITfContext> {
+        let manager = self.manager.borrow().clone()?;
+        let thread: ITfThreadMgr = manager.cast().ok()?;
+        unsafe { thread.GetFocus().ok()?.GetTop().ok() }
+    }
+
     fn key(&self, vk: usize) -> Option<Key> {
         if self.tid.get() == 0 || self.state.busy.get() {
             return None;
@@ -221,12 +267,19 @@ impl Service_Impl {
         let down = |key: VIRTUAL_KEY| unsafe {
             GetKeyState(key.0 as i32) < 0 || (key != VK_SHIFT && GetAsyncKeyState(key.0 as i32) < 0)
         };
-        if down(VK_CONTROL) && down(VK_MENU) && !down(VK_SHIFT) && !down(VK_RMENU) {
-            if vk == crate::config::number("BypassKey", 66) as usize {
+        if down(VK_CONTROL)
+            && !down(VK_SHIFT)
+            && !down(VK_RMENU)
+            && !down(VK_LWIN)
+            && !down(VK_RWIN)
+        {
+            let alt = down(VK_MENU);
+            if alt && vk == crate::config::number("BypassKey", 66) as usize {
                 return Some(Key::English);
             }
-            if vk == crate::config::number("UndoKey", 85) as usize
-                && self.state.undo.borrow().is_some()
+            if self.state.undo.borrow().is_some()
+                && ((!alt && vk == VK_Z.0 as usize)
+                    || (alt && vk == crate::config::number("UndoKey", 85) as usize))
             {
                 return Some(Key::Undo);
             }
@@ -321,19 +374,22 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         Ok(())
     }
     fn OnTestKeyDown(&self, ctx: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
-        let Some(context) = ctx.as_ref() else {
+        let focused = ctx.is_null().then(|| self.focused_context()).flatten();
+        let Some(context) = ctx.as_ref().or(focused.as_ref()) else {
             return Ok(false.into());
         };
         // Consume auto-repeat events for keys (like Enter/Tab/Esc) that just committed
         // or cancelled a composition, preventing leaked submissions while the key is held.
         let is_repeat = (l.0 & (1 << 30)) != 0;
-        if is_repeat
-            && self.state.word.borrow().is_none()
-            && self.eaten.borrow().contains(&w.0)
-        {
+        if is_repeat && self.state.word.borrow().is_none() && self.eaten.borrow().contains(&w.0) {
             return Ok(true.into());
         }
         let key = self.key(w.0);
+        // Preserve the undo record across modifier presses only. A subsequent
+        // edit, navigation or host shortcut belongs to the host's undo history.
+        if key != Some(Key::Undo) && !matches!(w.0, 16..=18 | 160..=165) {
+            self.state.undo.take();
+        }
         if key == Some(Key::Resume) {
             self.end_word();
             return Ok(false.into());
@@ -358,16 +414,16 @@ impl ITfKeyEventSink_Impl for Service_Impl {
     }
     fn OnKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
         let is_repeat = (l.0 & (1 << 30)) != 0;
-        if is_repeat
-            && self.state.word.borrow().is_none()
-            && self.eaten.borrow().contains(&w.0)
-        {
+        if is_repeat && self.state.word.borrow().is_none() && self.eaten.borrow().contains(&w.0) {
             return Ok(true.into());
         }
         let Some(key) = self.key(w.0) else {
             return Ok(false.into());
         };
-        let ctx = context.ok()?;
+        let focused = context.is_null().then(|| self.focused_context()).flatten();
+        let Some(ctx) = context.as_ref().or(focused.as_ref()) else {
+            return Ok(false.into());
+        };
         if key == Key::Resume {
             self.end_word();
             return Ok(false.into());
@@ -500,10 +556,37 @@ pub(crate) fn selection(ctx: &ITfContext, ec: u32) -> Result<ITfRange> {
         range.filter(|_| fetched == 1).ok_or_else(|| E_FAIL.into())
     }
 }
-fn sensitive(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Protected,
+    Normal,
+    NoLearning,
+}
+
+fn keyboard_disabled(ctx: &ITfContext) -> Result<bool> {
     unsafe {
-        if ctx.GetStatus()?.dwDynamicFlags & TS_SD_READONLY != 0 {
-            return Ok(true);
+        let mgr: ITfCompartmentMgr = ctx.cast()?;
+        for key in [
+            GUID_COMPARTMENT_KEYBOARD_DISABLED,
+            GUID_COMPARTMENT_EMPTYCONTEXT,
+        ] {
+            let value = mgr.GetCompartment(&key)?.GetValue()?;
+            if value.Anonymous.Anonymous.vt != VT_EMPTY && i32::try_from(&value)? != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn field(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<Field> {
+    unsafe {
+        let status = ctx.GetStatus()?;
+        let disabled = keyboard_disabled(ctx);
+        if status.dwDynamicFlags & (TS_SD_READONLY | TS_SD_LOADING) != 0
+            || matches!(disabled, Ok(true))
+        {
+            return Ok(Field::Protected);
         }
         use windows::Win32::UI::WindowsAndMessaging::*;
         let focused = GetFocus();
@@ -532,7 +615,7 @@ fn sensitive(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<bool> {
             if GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
                 || SendMessageW(hwnd, 0x00d2, None, None).0 != 0
             {
-                return Ok(true);
+                return Ok(Field::Protected);
             }
         }
         let value = match ctx
@@ -540,17 +623,40 @@ fn sensitive(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<bool> {
             .and_then(|p| p.GetValue(ec, range))
         {
             Ok(value) => value,
-            Err(e) if e.code() == E_FAIL && native_edit => {
-                let view = ctx.GetActiveView()?.GetWnd()?;
-                if view == hwnd || IsChild(view, hwnd).as_bool() {
-                    return Ok(false);
+            Err(e) if matches!(e.code(), E_FAIL | E_NOTIMPL) => {
+                if native_edit {
+                    let view = ctx.GetActiveView()?.GetWnd()?;
+                    if view == hwnd || IsChild(view, hwnd).as_bool() {
+                        return Ok(Field::NoLearning);
+                    }
+                }
+                // A transitory text store can omit the input-scope property.
+                // Require the focused editor, enabled TSF compartments and
+                // evidence of an active IME. Never learn in this fallback.
+                if matches!(disabled, Ok(false))
+                    && !focused.is_invalid()
+                    && crate::popup::editor_window(ctx) == Some(GetAncestor(focused, GA_ROOT))
+                    && GetWindowThreadProcessId(focused, None)
+                        == windows::Win32::System::Threading::GetCurrentThreadId()
+                {
+                    let transitory = status.dwStaticFlags & TS_SS_TRANSITORY != 0;
+                    let chrome = class.starts_with("chrome_widgetwin_")
+                        || class == "chrome_renderwidgethosthwnd";
+                    if (transitory && chrome && status.dwStaticFlags & TS_SS_NOHIDDENTEXT != 0)
+                        || (!native_edit
+                            && transitory
+                            && crate::popup::ime_point(focused).is_some())
+                        || (class == "zed::window" && has_ime(focused))
+                    {
+                        return Ok(Field::NoLearning);
+                    }
                 }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
         if value.Anonymous.Anonymous.vt == VT_EMPTY {
-            return Ok(false);
+            return Ok(Field::Normal);
         }
         let scope: ITfInputScope = IUnknown::try_from(&value)?.cast()?;
         let mut ptr = std::ptr::null_mut();
@@ -573,9 +679,26 @@ fn sensitive(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<bool> {
                         )
                     }));
         CoTaskMemFree(Some(ptr.cast()));
-        Ok(block)
+        Ok(if block {
+            Field::Protected
+        } else {
+            Field::Normal
+        })
     }
 }
+
+fn has_ime(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::Ime::*;
+    unsafe {
+        let imc = ImmGetContext(hwnd);
+        if imc.is_invalid() {
+            return false;
+        }
+        let _ = ImmReleaseContext(hwnd, imc);
+        true
+    }
+}
+
 fn caret(ctx: &ITfContext, ec: u32, range: ITfRange) -> Result<()> {
     unsafe {
         range.Collapse(ec, TF_ANCHOR_END)?;
@@ -608,13 +731,11 @@ impl Edit_Impl {
             .filter(|(c, _)| c == &self.ctx)
             .map(|(_, word)| word.clone());
         let limit = crate::config::candidate_count() as usize;
-        let reply = self
-            .state
-            .worker
-            .borrow()
-            .as_ref()
-            .ok_or(E_FAIL)?
-            .request(text, prev.as_deref(), limit);
+        let reply = self.state.worker.borrow().as_ref().ok_or(E_FAIL)?.request(
+            text,
+            prev.as_deref(),
+            limit,
+        );
         let handle = Rc::downgrade(&self.state);
         let context = self.ctx.clone();
         Ok(Popup::new(&self.ctx, ec, text, reply, move |idx| {
@@ -646,6 +767,12 @@ impl ITfEditSession_Impl for Edit_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         let ctx = &self.ctx;
         let mut current = self.state.word.take();
+        if current.as_ref().is_some_and(|word| &word.ctx != ctx) {
+            // The edit cookie is valid only in the document that granted it.
+            current = None;
+            self.state.prev_arabic.take();
+            self.state.undo.take();
+        }
         if self.key == Key::Leave {
             if let Some(word) = current {
                 unsafe { word.composition.EndComposition(ec)? }
@@ -653,10 +780,12 @@ impl ITfEditSession_Impl for Edit_Impl {
             return Ok(());
         }
         let sel = selection(ctx, ec).map_err(|e| Error::new(e.code(), "selection"))?;
-        if sensitive(ctx, ec, &sel).unwrap_or_else(|e| {
+        let field = field(ctx, ec, &sel).unwrap_or_else(|e| {
             crate::config::status("Scope", e.code());
-            true
-        }) {
+            Field::Protected
+        });
+        if field == Field::Protected {
+            self.state.prev_arabic.take();
             self.state.undo.take();
             if let Some(w) = current {
                 unsafe { w.composition.EndComposition(ec)? }
@@ -689,30 +818,13 @@ impl ITfEditSession_Impl for Edit_Impl {
                 return caret(ctx, ec, r);
             }
             if self.key == Key::Undo && current.is_none() {
-                if let Some((source, raw, arabic)) = self.state.undo.take()
-                    && source == *ctx
-                    && sel.IsEmpty(ec)?.as_bool()
+                let conversion = self.state.undo.take();
+                if let Some(last) = conversion
+                    && last.restore(ctx, ec, &sel)?
                 {
-                    let n = arabic.encode_utf16().count();
-                    let mut moved = 0;
-                    sel.ShiftStart(ec, -(n as i32) - 1, &mut moved, std::ptr::null())?;
-                    let mut buf = vec![0; n + 1];
-                    let mut count = 0;
-                    sel.GetText(ec, 0, &mut buf, &mut count)?;
-                    let previous = String::from_utf16_lossy(&buf[..count as usize]);
-                    let boundary = previous.strip_prefix(&arabic).filter(|rest| {
-                        rest.len() == 1
-                            && rest.chars().all(|c| c.is_ascii_punctuation() || c == ' ')
-                    });
-                    if previous.ends_with(&arabic) || boundary.is_some() {
-                        if previous.ends_with(&arabic) && count as usize > n {
-                            sel.ShiftStart(ec, 1, &mut moved, std::ptr::null())?;
-                        }
-                        let value = raw + boundary.unwrap_or("");
-                        sel.SetText(ec, 0, &value.encode_utf16().collect::<Vec<_>>())?;
-                        self.eaten.set(true);
-                        caret(ctx, ec, sel)?;
-                    }
+                    self.eaten.set(true);
+                    self.state.prev_arabic.take();
+                    caret(ctx, ec, sel)?;
                 }
                 return Ok(());
             }
@@ -776,8 +888,10 @@ impl ITfEditSession_Impl for Edit_Impl {
                             // Consume Enter, Tab, Pick, and Boundary completely so host apps
                             // (e.g. Chrome Search, Discord) never receive a duplicate Enter/Tab.
                             self.eaten.set(true);
+                            let end = range.Clone().ok();
                             caret(ctx, ec, range)?;
                             if is_arabic
+                                && field == Field::Normal
                                 && selected.is_some()
                                 && crate::config::number("Personal", 0) != 0
                                 && crate::config::number("Learn", 0) != 0
@@ -795,9 +909,18 @@ impl ITfEditSession_Impl for Edit_Impl {
                                 } else {
                                     self.state.prev_arabic.take();
                                 }
-                                self.state
-                                    .undo
-                                    .replace(Some((ctx.clone(), w.text.clone(), top)));
+                                if let Some(end) = end {
+                                    let mut original = w.text.clone();
+                                    if let Some(c) = suffix {
+                                        original.push(c);
+                                    }
+                                    self.state.undo.replace(Some(Conversion {
+                                        context: ctx.clone(),
+                                        end,
+                                        written,
+                                        original,
+                                    }));
+                                }
                             } else {
                                 self.state.prev_arabic.take();
                             }
@@ -940,18 +1063,43 @@ fn private_document() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         // Enter during active composition MUST be eaten on TestKeyDown, KeyDown, KeyRepeat, TestKeyUp, KeyUp
-        assert!(sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1)).unwrap().as_bool());
-        assert!(sink.OnKeyDown(&ctx, WPARAM(13), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnKeyDown(&ctx, WPARAM(13), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
         // Held Enter key-repeat (bit 30 set) MUST still be eaten until KeyUp
         let repeat_lparam = LPARAM((1isize << 30) | 1);
-        assert!(sink.OnTestKeyDown(&ctx, WPARAM(13), repeat_lparam).unwrap().as_bool());
-        assert!(sink.OnKeyDown(&ctx, WPARAM(13), repeat_lparam).unwrap().as_bool());
-        assert!(sink.OnTestKeyUp(&ctx, WPARAM(13), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            sink.OnTestKeyDown(&ctx, WPARAM(13), repeat_lparam)
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnKeyDown(&ctx, WPARAM(13), repeat_lparam)
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnTestKeyUp(&ctx, WPARAM(13), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
         assert!(sink.OnKeyUp(&ctx, WPARAM(13), LPARAM(1)).unwrap().as_bool());
         let length = GetWindowTextW(hwnd, &mut text);
         assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "إزيك");
         // Fresh Enter AFTER composition ended MUST pass through to the app normally!
-        assert!(!sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            !sink
+                .OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
 
         // 2. Verify Tab commits candidate and consumes Tab (no focus jump!)
         SetWindowTextW(hwnd, w!("")).unwrap();
@@ -959,13 +1107,30 @@ fn private_document() {
             assert!(service.edit(&ctx, Key::Type(c)).unwrap());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(sink.OnTestKeyDown(&ctx, WPARAM(9), LPARAM(1)).unwrap().as_bool());
-        assert!(sink.OnKeyDown(&ctx, WPARAM(9), LPARAM(1)).unwrap().as_bool());
-        assert!(sink.OnTestKeyUp(&ctx, WPARAM(9), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            sink.OnTestKeyDown(&ctx, WPARAM(9), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnKeyDown(&ctx, WPARAM(9), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnTestKeyUp(&ctx, WPARAM(9), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
         assert!(sink.OnKeyUp(&ctx, WPARAM(9), LPARAM(1)).unwrap().as_bool());
         let length = GetWindowTextW(hwnd, &mut text);
         assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "إزيك");
-        assert!(!sink.OnTestKeyDown(&ctx, WPARAM(9), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            !sink
+                .OnTestKeyDown(&ctx, WPARAM(9), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
 
         // 3. Verify Escape cancels composition keeping raw Latin and consumes Esc
         SetWindowTextW(hwnd, w!("")).unwrap();
@@ -973,13 +1138,30 @@ fn private_document() {
             assert!(service.edit(&ctx, Key::Type(c)).unwrap());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(sink.OnTestKeyDown(&ctx, WPARAM(27), LPARAM(1)).unwrap().as_bool());
-        assert!(sink.OnKeyDown(&ctx, WPARAM(27), LPARAM(1)).unwrap().as_bool());
-        assert!(sink.OnTestKeyUp(&ctx, WPARAM(27), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            sink.OnTestKeyDown(&ctx, WPARAM(27), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnKeyDown(&ctx, WPARAM(27), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            sink.OnTestKeyUp(&ctx, WPARAM(27), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
         assert!(sink.OnKeyUp(&ctx, WPARAM(27), LPARAM(1)).unwrap().as_bool());
         let length = GetWindowTextW(hwnd, &mut text);
         assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "ezayak");
-        assert!(!sink.OnTestKeyDown(&ctx, WPARAM(27), LPARAM(1)).unwrap().as_bool());
+        assert!(
+            !sink
+                .OnTestKeyDown(&ctx, WPARAM(27), LPARAM(1))
+                .unwrap()
+                .as_bool()
+        );
 
         // 4. Verify Ctrl+A/C/V/X/Z shortcuts pass through untouched
         let mut original = [0u8; 256];
@@ -1191,10 +1373,78 @@ impl ITfKeystrokeMgr_Impl for HeadlessHost_Impl {
     }
 }
 
-/// Exercises an `ITfTextInputProcessorEx` (loaded either in-process or via COM
-/// `CoCreateInstance`) completely headlessly against a real invisible `RICHEDIT50W`
-/// control and Windows `ITfThreadMgr`. Creates ZERO visible windows and never steals focus.
+/// The installer has no focused document. Check the real TSF document stack and
+/// the registered TIP's sink lifecycle without requesting desktop activation.
 pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
+    use crate::maintenance::step;
+    unsafe {
+        let mgr: ITfThreadMgr = step(
+            "CoCreateInstance(ThreadMgr)",
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER),
+        )?;
+        let thread_id = step("ThreadMgr.Activate", mgr.Activate())?;
+        let result = (|| -> Result<()> {
+            let client: ITfClientId = step("QueryInterface(ITfClientId)", mgr.cast())?;
+            let id = step("GetClientId(7arf)", client.GetClientId(&SERVICE))?;
+            let doc = step("CreateDocumentMgr", mgr.CreateDocumentMgr())?;
+            let mut context = None;
+            let mut cookie = 0;
+            step(
+                "CreateContext",
+                doc.CreateContext(thread_id, 0, None, &mut context, &mut cookie),
+            )?;
+            let ctx = context.ok_or_else(|| Error::new(E_POINTER, "Missing TSF context"))?;
+            step("DocumentMgr.Push", doc.Push(&ctx))?;
+            let top = step("DocumentMgr.GetTop", doc.GetTop());
+            let popped = step("DocumentMgr.Pop", doc.Pop(TF_POPF_ALL));
+            if top? != ctx {
+                return Err(Error::new(
+                    HRESULT(0x8004a710u32 as i32),
+                    "TSF context mismatch",
+                ));
+            }
+            popped?;
+
+            // Only Windows may attach a foreground sink to the desktop. Use a
+            // private keystroke manager to inspect the TIP's subscription.
+            let host = ComObject::new(HeadlessHost {
+                advised_tid: Cell::new(0),
+                advised_foreground: Cell::new(false),
+                sink: RefCell::new(None),
+            });
+            let host_mgr: ITfThreadMgr = host.to_interface();
+            step("TIP.ActivateEx", tip.ActivateEx(&host_mgr, id, 0))?;
+            let subscribed = host.advised_tid.get() == id
+                && host.advised_foreground.get()
+                && host.sink.borrow().is_some();
+            step("TIP.Deactivate", tip.Deactivate())?;
+            if !subscribed || host.advised_tid.get() != 0 || host.sink.borrow().is_some() {
+                return Err(Error::new(
+                    HRESULT(0x8004a711u32 as i32),
+                    "Key sink lifecycle mismatch",
+                ));
+            }
+            Ok(())
+        })();
+        let stopped = step("ThreadMgr.Deactivate", mgr.Deactivate());
+        result.and(stopped)
+    }
+}
+
+#[test]
+fn windowless_activation() {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let tip: ITfTextInputProcessorEx = Service::new_tracked().into();
+        verify_tip_headless(&tip).unwrap();
+        drop(tip);
+        CoUninitialize();
+    }
+}
+
+// RichEdit needs its own document and edit sessions. Never link this path into setup.
+#[cfg(test)]
+fn verify_richedit(tip: &ITfTextInputProcessorEx) -> Result<()> {
     use std::time::{Duration, Instant};
     use windows::Win32::{System::LibraryLoader::*, UI::WindowsAndMessaging::*};
 
@@ -1213,7 +1463,7 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
 
     unsafe {
         let mgr: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
-        let _thread_tid = mgr.Activate()?;
+        let thread_tid = mgr.Activate()?;
         let service_tid = mgr.cast::<ITfClientId>()?.GetClientId(&SERVICE)?;
 
         let host = ComObject::new(HeadlessHost {
@@ -1251,9 +1501,17 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
             None,
         )?;
 
+        // RichEdit uses this thread's keyboard state. Never inherit the
+        // caller's Caps Lock or held shortcuts in the test fixture.
+        let mut initial = [0u8; 256];
+        GetKeyboardState(&mut initial)?;
         let result = (|| -> Result<()> {
+            SetKeyboardState(&[0; 256])?;
             if IsWindowVisible(hwnd).as_bool() {
-                return Err(Error::new(E_FAIL, "Headless RichEdit window became visible"));
+                return Err(Error::new(
+                    E_FAIL,
+                    "Headless RichEdit window became visible",
+                ));
             }
             let style = SendMessageW(
                 hwnd,
@@ -1275,8 +1533,27 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
             // Allow the in-process worker thread to initialize the standalone engine.
             pump(60);
 
+            let prepare = |keys: &[u8; 256]| -> Result<()> {
+                // The installed DLL also checks physical modifiers. Wait
+                // for release before sending a test event to its private sink.
+                let start = Instant::now();
+                while [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                    .iter()
+                    .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
+                {
+                    if start.elapsed() >= Duration::from_secs(2) {
+                        return Err(Error::new(
+                            E_UNEXPECTED,
+                            "Desktop modifier active during isolated input test",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                SetKeyboardState(keys)
+            };
             // 1. Verify Enter commits "إزيك" AND consumes Enter completely.
             for &c in b"EZAYAK" {
+                prepare(&[0; 256])?;
                 let w = WPARAM(c as usize);
                 if !sink.OnTestKeyDown(&ctx, w, LPARAM(1))?.as_bool() {
                     return Err(Error::new(
@@ -1294,6 +1571,7 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
                 let _ = sink.OnKeyUp(&ctx, w, LPARAM(1));
                 pump(10);
             }
+            prepare(&[0; 256])?;
             if !sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1))?.as_bool()
                 || !sink.OnKeyDown(&ctx, WPARAM(13), LPARAM(1))?.as_bool()
                 || !sink.OnTestKeyUp(&ctx, WPARAM(13), LPARAM(1))?.as_bool()
@@ -1304,12 +1582,7 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
                     "Enter key was not consumed during candidate commit",
                 ));
             }
-            if sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1))?.as_bool() {
-                return Err(Error::new(
-                    HRESULT(0x8004a707u32 as i32),
-                    "Normal Enter outside composition was unexpectedly consumed",
-                ));
-            }
+
             let mut text = [0u16; 64];
             let n = GetWindowTextW(hwnd, &mut text);
             if String::from_utf16_lossy(&text[..n as usize]) != "إزيك" {
@@ -1319,9 +1592,76 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
                 ));
             }
 
+            // Exercise the real key sink using modifier state on this thread only.
+            let undo = |alt: bool, expected: &str| -> Result<()> {
+                let mut saved = [0u8; 256];
+                GetKeyboardState(&mut saved)?;
+                let mut keys = saved;
+                keys[VK_CONTROL.0 as usize] = 0x80;
+                keys[VK_MENU.0 as usize] = if alt { 0x80 } else { 0 };
+                let key = WPARAM(if alt {
+                    crate::config::number("UndoKey", 85) as usize
+                } else {
+                    90
+                });
+                prepare(&keys)?;
+                let routed = (|| -> Result<()> {
+                    let _ = sink.OnTestKeyDown(&ctx, WPARAM(17), LPARAM(1))?;
+                    if alt {
+                        let _ = sink.OnTestKeyDown(&ctx, WPARAM(18), LPARAM(1))?;
+                    }
+                    let chord = if alt { "configured undo" } else { "Ctrl+Z" };
+                    let check = |ok: bool, stage: &str| -> Result<()> {
+                        if !ok {
+                            let modifiers = GetKeyState(VK_CONTROL.0 as i32) < 0
+                                && (GetKeyState(VK_MENU.0 as i32) < 0) == alt;
+                            return Err(Error::new(
+                                E_UNEXPECTED,
+                                format!(
+                                    "{chord} failed at {stage}, test modifiers intact={modifiers}"
+                                ),
+                            ));
+                        }
+                        Ok(())
+                    };
+                    check(
+                        sink.OnTestKeyDown(&ctx, key, LPARAM(1))?.as_bool(),
+                        "OnTestKeyDown",
+                    )?;
+                    check(sink.OnKeyDown(&ctx, key, LPARAM(1))?.as_bool(), "OnKeyDown")?;
+                    check(sink.OnKeyUp(&ctx, key, LPARAM(1))?.as_bool(), "OnKeyUp")?;
+                    check(
+                        !sink.OnTestKeyDown(&ctx, key, LPARAM(1))?.as_bool(),
+                        "host passthrough",
+                    )
+                })();
+                SetKeyboardState(&saved)?;
+                let mut buf = [0u16; 64];
+                let length = GetWindowTextW(hwnd, &mut buf);
+                routed?;
+                if !expected
+                    .encode_utf16()
+                    .eq(buf[..length as usize].iter().copied())
+                {
+                    return Err(Error::new(
+                        E_UNEXPECTED,
+                        "Undo routing or exact restoration failed",
+                    ));
+                }
+                Ok(())
+            };
+            undo(true, "ezayak")?;
+            if sink.OnTestKeyDown(&ctx, WPARAM(13), LPARAM(1))?.as_bool() {
+                return Err(Error::new(
+                    HRESULT(0x8004a707u32 as i32),
+                    "Normal Enter outside composition was unexpectedly consumed",
+                ));
+            }
+
             // 2. Verify Space boundary commit -> "إزيك "
             SetWindowTextW(hwnd, w!(""))?;
             for &c in b"EZAYAK " {
+                prepare(&[0; 256])?;
                 let w = WPARAM(c as usize);
                 if !sink.OnTestKeyDown(&ctx, w, LPARAM(1))?.as_bool()
                     || !sink.OnKeyDown(&ctx, w, LPARAM(1))?.as_bool()
@@ -1342,13 +1682,83 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
                     "Unexpected RichEdit Space result",
                 ));
             }
+            undo(false, "ezayak ")?;
+            if sink.OnTestKeyDown(&ctx, WPARAM(32), LPARAM(1))?.as_bool() {
+                return Err(Error::new(
+                    E_UNEXPECTED,
+                    "Space consumed outside composition",
+                ));
+            }
+            SetWindowTextW(hwnd, w!(""))?;
+            for &c in b"EZAYAK" {
+                prepare(&[0; 256])?;
+                let key = WPARAM(c as usize);
+                if !sink.OnKeyDown(&ctx, key, LPARAM(1))?.as_bool() {
+                    return Err(Error::new(E_UNEXPECTED, "Punctuation composition failed"));
+                }
+                let _ = sink.OnKeyUp(&ctx, key, LPARAM(1))?;
+            }
+            prepare(&[0; 256])?;
+            let comma = WPARAM(188);
+            if !sink.OnKeyDown(&ctx, comma, LPARAM(1))?.as_bool() {
+                return Err(Error::new(E_UNEXPECTED, "Comma commit failed"));
+            }
+            let _ = sink.OnKeyUp(&ctx, comma, LPARAM(1))?;
+            undo(false, "ezayak,")?;
+
+            // Exercise Ctrl shortcuts while composing on this test thread only.
+            prepare(&[0; 256])?;
+            if !sink.OnKeyDown(&ctx, WPARAM(65), LPARAM(1))?.as_bool() {
+                return Err(Error::new(E_UNEXPECTED, "Cannot begin shortcut check"));
+            }
+            if !sink.OnKeyUp(&ctx, WPARAM(65), LPARAM(1))?.as_bool() {
+                return Err(Error::new(E_UNEXPECTED, "Character key-up leaked"));
+            }
+            let mut original = [0u8; 256];
+            GetKeyboardState(&mut original)?;
+            let mut control = original;
+            control[VK_CONTROL.0 as usize] = 0x80;
+            prepare(&control)?;
+            let results =
+                [65, 67, 86, 88, 90].map(|key| sink.OnTestKeyDown(&ctx, WPARAM(key), LPARAM(1)));
+            SetKeyboardState(&original)?;
+            for result in results {
+                if result?.as_bool() {
+                    return Err(Error::new(E_UNEXPECTED, "Host shortcut consumed"));
+                }
+            }
+
+            let compartments: ITfCompartmentMgr = ctx.cast()?;
+            for key in [
+                GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                GUID_COMPARTMENT_EMPTYCONTEXT,
+            ] {
+                let compartment = compartments.GetCompartment(&key)?;
+                compartment.SetValue(thread_tid, &VARIANT::from(1i32))?;
+                let blocked = sink.OnKeyDown(&ctx, WPARAM(88), LPARAM(1));
+                compartment.SetValue(thread_tid, &VARIANT::from(0i32))?;
+                if blocked?.as_bool() {
+                    return Err(Error::new(
+                        E_UNEXPECTED,
+                        "Disabled text context accepted input",
+                    ));
+                }
+            }
+            SendMessageW(hwnd, 0x00cc, Some(WPARAM(42)), None);
+            if SendMessageW(hwnd, 0x00d2, None, None).0 == 0
+                || sink.OnKeyDown(&ctx, WPARAM(88), LPARAM(1))?.as_bool()
+            {
+                return Err(Error::new(E_UNEXPECTED, "Masked edit protection failed"));
+            }
             Ok(())
         })();
 
+        let restored = SetKeyboardState(&initial);
         let deact = tip.Deactivate();
         let _ = DestroyWindow(hwnd);
         let _ = mgr.Deactivate();
         result?;
+        restored?;
         deact?;
         if host.advised_tid.get() != 0 {
             return Err(Error::new(E_FAIL, "TIP did not unadvise key event sink"));
@@ -1358,12 +1768,25 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
 }
 
 #[test]
+#[ignore = "Requires an installed 7arf COM service"]
+fn installed_richedit() {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let tip: ITfTextInputProcessorEx =
+            CoCreateInstance(&SERVICE, None, CLSCTX_INPROC_SERVER).unwrap();
+        verify_richedit(&tip).unwrap();
+        drop(tip);
+        CoUninitialize();
+    }
+}
+
+#[test]
 fn headless_hidden_richedit_probe() {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         let tip: ITfTextInputProcessorEx = Service::new_tracked().into();
-        verify_tip_headless(&tip).unwrap();
+        verify_richedit(&tip).unwrap();
         assert!(FindWindowW(w!("7arf.Menu.DBCC6B67"), w!("7arf")).is_err());
         drop(tip);
         CoUninitialize();

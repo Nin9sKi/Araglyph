@@ -5,6 +5,12 @@
 <h1 align="center">7arf | حرف</h1>
 <p align="center"><strong>Type Franco. Write Arabic.</strong></p>
 <p align="center">A native, offline Franco-Arabic input method for Windows.</p>
+
+<p align="center">
+  <a href="https://github.com/Nin9sKi/7arf/releases/latest"><img src="assets/download-windows.svg" alt="Download 7arf for Windows" width="384"></a>
+</p>
+<p align="center"><small>Windows 10 and 11 · x64 · Free for personal use<br>Installer publication pending. <a href="#installation">Check availability and installation steps</a></small></p>
+
 <p align="center">
   <img alt="Version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-00B8D9">
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
@@ -38,13 +44,19 @@ Franco is a familiar way of writing Arabic using Latin letters and numbers, part
 
 Unlike a website or a standalone text converter, 7arf integrates directly into the Windows input system through the native Text Services Framework (TSF). Switch to 7arf, type Franco, and insert Arabic directly into supported applications.
 
+Use 7arf as an **offline Arabic keyboard** for Egyptian Franco and Arabizi. Type `7` for ح or `3` for ع on your usual keyboard. Arabic transliteration keeps the words you speak, including Egyptian Arabic expressions.
+
+<p dir="rtl" lang="ar">مع <strong>حرف (7arf)</strong> تقدر تكتب فرانكو مصري بحروف إنجليزية وأرقام، وتختار الكلمة بالعربي من الاقتراحات. جرّب كتابة <bdi>ezayak</bdi> وهتظهر «إزيك». تحويل الفرانكو إلى عربي بيشتغل على ويندوز من غير إنترنت أو كيبورد عربي.</p>
+
 ## Why 7arf exists
 
 Microsoft Maren once offered a convenient way to type Arabic using Latin characters. After its discontinuation, the experience it provided became increasingly difficult to find on modern Windows systems.
 
 7arf was created to bring that convenience back through an independent, modern implementation built in Rust. It is not an official Microsoft product, a Maren patch, or a wrapper around its engine. Version 0.2.0 includes its own transliteration engine and linguistic resources.
 
-The goal is simple: make Arabic typing feel natural for people who already think and type in Franco.
+For people who miss the discontinued input method, 7arf is an independently developed **Microsoft Maren alternative** for Windows 10 and 11. The project has no affiliation with or endorsement from Microsoft, Google or Yamli.
+
+The goal is to make Arabic typing feel natural for people who already think and type in Franco.
 
 ## See it in action
 
@@ -66,14 +78,21 @@ These examples illustrate the intended conversion. Suggestions can vary with con
 
 ### Installation
 
-1. Visit the [Releases page](https://github.com/Nin9sKi/7arf/releases) and check whether a tested installer is available.
-2. Download and run the installer if one is published. Otherwise, see the source build instructions below.
-3. Select **7arf** from the Windows input switcher (`Win + Space`).
-4. Open a supported text field, type a Franco word and choose an Arabic suggestion.
+**The Windows installer has not been published yet.** When it is available, you’ll only need the `.exe` file. You can ignore the source code archives.
+
+1. Click **[Download 7arf for Windows](https://github.com/Nin9sKi/7arf/releases/latest)**.
+2. Under **Assets**, download **7arf-Setup.exe** and open it from your Downloads folder.
+3. Follow the installation instructions and select **Finish**.
+4. Press **Alt + Shift** until you reach **Arabic**. If Windows selects a standard layout such as **Arabic (101)**, hold **Win** and tap **Space** until **7arf** is highlighted, then release **Win**.
+5. Start typing Franco. Try `ezayak` followed by **Space** to write إزيك.
+
+> **Tip** · If **Alt + Shift** is disabled or you don’t see Arabic, use **Win + Space** to select **7arf** directly.
+
+**Direct installer link (pending publication)** · [7arf-Setup.exe](https://github.com/Nin9sKi/7arf/releases/latest/download/7arf-Setup.exe) will work once the file is added to the [latest release](https://github.com/Nin9sKi/7arf/releases). No GitHub account, source download or compilation is needed.
 
 Unsigned installers may trigger Windows SmartScreen. Only use trusted release files and verify published checksums where available.
 
-> **Development status:** Version 0.2.0 is the current source version in this repository. Clean-machine installation, registered-profile activation, upgrades, uninstall and broad third-party application compatibility require further live validation. See [TEST_STATUS.md](TEST_STATUS.md) for the recorded test scope. A source release does not imply that a production-ready installer is available.
+> **Development status** · Version 0.2.0 is the current source version. Windows 11 installation, registered-profile checks, a same-version upgrade and uninstall passed locally. A live Windows 11 test also confirmed the fixes for typing in Discord, suggestions in WhatsApp and Undo. Clean-machine installation and other applications still need validation. See [TEST_STATUS.md](TEST_STATUS.md) for the recorded test scope. A source release does not imply that a production-ready installer is available.
 
 ## License
 
@@ -128,18 +147,22 @@ This is not an OSI-approved open-source license. Previously granted license righ
 
 | Shortcut | Action |
 | --- | --- |
-| `Win + Space` | Switch Windows input methods |
+| `Alt + Shift` | Cycle through input languages if this shortcut is enabled in Windows |
+| `Win + Space` | Select 7arf directly, including when a standard Arabic layout is active |
 | `Space`, `Enter`, `Tab` | Commit the selected suggestion during composition |
 | `↑` / `↓` | Navigate suggestions |
 | `F1`–`F9` | Select a numbered candidate |
 | `Alt + 1`–`9` | Select a candidate when enabled |
 | `Esc` | Keep the original Latin word during composition |
 | `Ctrl + Alt + B` | English bypass for one word |
-| `Ctrl + Alt + U` | Undo the most recent conversion |
+| `Ctrl + Z` | Restore the last conversion immediately, while the caret is still at its end |
+| `Ctrl + Alt + U` | Undo the most recent conversion (configurable shortcut) |
 | `Ctrl + Alt + S` | Open settings |
 | `Ctrl + Alt + I` | Toggle floating indicator |
 | `Ctrl + Alt + E` | Toggle 7arf |
 | `Ctrl + Alt + K` | Switch between English and 7arf |
+
+When an app cannot report the caret location, look for suggestions near the pointer or the bottom of the active editor. After an update, fully quit and reopen any chat apps that were already running.
 
 Shortcuts can be customized in the desktop application. See the [User Guide](USER_GUIDE.md) for more details.
 
@@ -193,7 +216,7 @@ flowchart LR
 
 ### Recorded engine benchmarks
 
-The repository's [test report](TEST_STATUS.md) records the following offline benchmark results for version 0.2.0 using a 160-query corpus:
+The [performance report](reports/performance.md) records these earlier offline results for version 0.2.0 using a 160-query corpus. It also covers the expanded dictionary.
 
 | Metric | x64 | x86 |
 | --- | ---: | ---: |
@@ -203,7 +226,7 @@ The repository's [test report](TEST_STATUS.md) records the following offline ben
 | Maximum query latency | 110 µs | 137 µs |
 | Empty results | 0 | 0 |
 
-The reported engine data includes 1,553 entries, 5,119 variants and 335 context pairs. These are engine-only measurements from the documented test environment, not guarantees of end-to-end latency or accuracy on every machine.
+These earlier benchmarks used 1,553 entries, 5,119 variants and 335 context pairs. The expanded dictionary contains 1,837 entries and 5,844 spellings. These are engine-only measurements from the documented test environment, not guarantees of end-to-end latency or accuracy on every machine.
 
 ## Build from source
 
@@ -240,7 +263,7 @@ To include the native Windows RichEdit TSF integration tests:
 .\scripts\build.ps1 -Interactive
 ```
 
-The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic data and `SHA256SUMS`. It recreates the `dist` directory, so keep any previous release artifacts elsewhere before rebuilding.
+The build script generates `dist\7arf-Setup.exe` and an identical versioned copy, `dist\7arf-Setup-0.2.0.exe`, alongside the binaries, linguistic data and `SHA256SUMS`. Save earlier builds elsewhere before rebuilding.
 
 ## Project structure
 
@@ -280,3 +303,13 @@ The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic dat
 <p align="center">
   <img alt="Discord: ninestens" src="https://img.shields.io/badge/Discord-ninestens-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white">
 </p>
+
+## Search Keywords
+
+**English**
+
+Franco Arabic, Franco Egyptian, Egyptian Franco, Franco keyboard, Arabizi, Arabish, Arabic chat alphabet, Arabic transliteration, English to Arabic typing, Latin to Arabic converter, Franco to Arabic converter, Arabic phonetic keyboard, Arabic input method, Arabic IME, Arabic typing software, Microsoft Maren, Microsoft Maren alternative, Microsoft Maren replacement, Maren for Windows 11, Maren for Windows 10, Yamli alternative, Google Arabic Input Tools alternative, offline Arabic keyboard, Egyptian Arabic keyboard, Windows Arabic transliteration, Arabic keyboard for PC, Arabic typing without Arabic keyboard, Rust Arabic input method, free Arabic typing software, 7arf, Harf.
+
+**Arabic · العربية**
+
+<p dir="rtl" lang="ar">فرانكو، فرانكو عربي، فرانكو مصري، تحويل الفرانكو إلى عربي، تحويل الفرانكو للعربي، كتابة العربي بالإنجليزي، كتابة العربي بحروف إنجليزية، تحويل الحروف الإنجليزية إلى العربية، برنامج تحويل الفرانكو، كيبورد فرانكو، كيبورد عربي، لوحة مفاتيح عربية، الكتابة بالعربي، برنامج كتابة عربي، مايكروسوفت مارن، بديل مايكروسوفت مارن، بديل مارن، مارن ويندوز 11، تحويل العربيزي إلى عربي، كتابة عربي بدون كيبورد عربي، برنامج حرف، حرف.</p>

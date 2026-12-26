@@ -165,12 +165,7 @@ impl Engine {
         results
     }
 
-    fn query_single_word(
-        &self,
-        raw: &str,
-        prev_arabic: Option<&str>,
-        limit: usize,
-    ) -> Vec<String> {
+    fn query_single_word(&self, raw: &str, prev_arabic: Option<&str>, limit: usize) -> Vec<String> {
         // Pure multi-digit numbers (e.g., 123, 2026) -> Arabic-Indic + Western numerals
         if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_digit()) {
             let mut out = Vec::new();
@@ -250,8 +245,8 @@ impl Engine {
         }
 
         // 6. Weighted phonetic beam-search transducer (handles ALL unseen words, slang & names)
-        let need_beam = scores.len() < limit.min(4)
-            || scores.values().copied().max().unwrap_or(0) < 220;
+        let need_beam =
+            scores.len() < limit.min(4) || scores.values().copied().max().unwrap_or(0) < 220;
         if need_beam {
             let beam = transliterate_beam(&lower_norm, limit.max(6));
             for (rank, (arabic, bscore)) in beam.into_iter().enumerate() {
@@ -265,18 +260,18 @@ impl Engine {
             && !prev.is_empty()
         {
             for (cand, score) in scores.iter_mut() {
-                if let Some(&boost) = self
-                    .data
-                    .bigrams
-                    .get(&(prev.to_owned(), cand.clone()))
-                {
+                if let Some(&boost) = self.data.bigrams.get(&(prev.to_owned(), cand.clone())) {
                     *score += boost * 2;
                 }
             }
         }
 
         let mut ranked: Vec<(String, i32)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let mut out = Vec::with_capacity(limit);
         let mut seen = HashSet::new();
@@ -355,10 +350,28 @@ impl Engine {
         for &(p_lat, p_ar, pen) in PROCLITICS {
             let is_article = matches!(
                 p_lat,
-                "el" | "al" | "wel" | "wal" | "bel" | "bal" | "fel" | "fal" | "lel" | "lal"
-                    | "kel" | "kal" | "abdel" | "3abdel" | "abou" | "abo"
+                "el" | "al"
+                    | "wel"
+                    | "wal"
+                    | "bel"
+                    | "bal"
+                    | "fel"
+                    | "fal"
+                    | "lel"
+                    | "lal"
+                    | "kel"
+                    | "kal"
+                    | "abdel"
+                    | "3abdel"
+                    | "abou"
+                    | "abo"
             );
             let min_stem = if is_article { 2 } else { 3 };
+            // A complete dictionary word such as "lessa" should not be split
+            // into an implicit one-letter preposition and "essa" (story).
+            if p_lat.len() == 1 && self.data.exact_ci.contains_key(word) {
+                continue;
+            }
             if let Some(stem) = word.strip_prefix(p_lat)
                 && stem.len() >= min_stem
             {
@@ -804,12 +817,10 @@ fn data_dir_candidates() -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut dirs = Vec::new();
-    // 1. Directory next to our own DLL/EXE module (e.g. C:\Program Files\7arf\data)
     if let Some(mod_dir) = current_module_dir() {
         dirs.push(mod_dir.join("data"));
-    } else {
-        // 2. Standard install directory fallback only when module path is unavailable
-        dirs.push(PathBuf::from(r"C:\Program Files\7arf\data"));
+    } else if let Ok(directory) = crate::maintenance::install_dir() {
+        dirs.push(directory.join("data"));
     }
     dirs
 }
@@ -888,35 +899,17 @@ fn load_engine_data() -> EngineData {
             let lower = v.to_ascii_lowercase();
             let has_upper = v.bytes().any(|b| b.is_ascii_uppercase());
             if has_upper {
-                push_unique_lex(
-                    exact_cs.entry(v.to_owned()).or_default(),
-                    &arabic,
-                    score,
-                );
+                push_unique_lex(exact_cs.entry(v.to_owned()).or_default(), &arabic, score);
             }
-            push_unique_lex(
-                exact_ci.entry(lower.clone()).or_default(),
-                &arabic,
-                score,
-            );
+            push_unique_lex(exact_ci.entry(lower.clone()).or_default(), &arabic, score);
 
             let skel = phonetic_key(&lower);
             if !skel.is_empty() {
-                push_unique_skel(
-                    skeleton.entry(skel).or_default(),
-                    &arabic,
-                    &lower,
-                    score,
-                );
+                push_unique_skel(skeleton.entry(skel).or_default(), &arabic, &lower, score);
             }
             let cons = consonant_key(&lower);
             if cons.len() >= 2 {
-                push_unique_skel(
-                    consonants.entry(cons).or_default(),
-                    &arabic,
-                    &lower,
-                    score,
-                );
+                push_unique_skel(consonants.entry(cons).or_default(), &arabic, &lower, score);
             }
         }
     }
@@ -1063,15 +1056,75 @@ mod tests {
     }
 
     #[test]
+    fn egyptian_chat_and_bare_words() {
+        let engine = Engine::connect().unwrap();
+        for (word, expected) in [
+            ("salam", "سلام"),
+            ("5eir", "خير"),
+            ("mohem", "مهم"),
+            ("shams", "شمس"),
+            ("madrasa", "مدرسة"),
+            ("ba7r", "بحر"),
+            ("gom3a", "جمعة"),
+            ("leil", "ليل"),
+            ("3elm", "علم"),
+            ("donya", "دنيا"),
+            ("kas", "كاس"),
+            ("sho8l", "شغل"),
+            ("mosta7il", "مستحيل"),
+            ("cinema", "سينما"),
+            ("555", "خخخ"),
+            ("7adretak", "حضرتك"),
+            ("sad2ni", "صدقني"),
+            ("ab2a", "أبقى"),
+            ("mafrood", "مفروض"),
+            ("botola", "بطولة"),
+            ("subhanallah", "سبحان الله"),
+            ("bismillah", "بسم الله"),
+            ("el7", "الحمد لله"),
+        ] {
+            assert_eq!(engine.query(word).unwrap()[0], expected, "{word}");
+        }
+        for (word, unwanted) in [
+            ("lessa", "لقصة"),
+            ("yasta", "أسيوط"),
+            ("zaki", "إزيك"),
+            ("gool", "يوليو"),
+        ] {
+            assert!(
+                !engine.query(word).unwrap().iter().any(|v| v == unwanted),
+                "{word}"
+            );
+        }
+        for (word, chat, formal) in [
+            ("shokran", "شكرا", "شكراً"),
+            ("tab3an", "طبعا", "طبعاً"),
+            ("gedan", "جدا", "جداً"),
+            ("fe3lan", "فعلا", "فعلاً"),
+            ("aslan", "أصلا", "أصلاً"),
+            ("dayman", "دايما", "دايماً"),
+            ("ahlan", "أهلا", "أهلاً"),
+        ] {
+            let choices = engine.query(word).unwrap();
+            assert_eq!(choices[0], chat);
+            assert!(choices.iter().any(|v| v == formal));
+        }
+    }
+
+    #[test]
     fn context_aware_bigram_boosts_expected_next_word() {
         let engine = Engine::connect().unwrap();
-        let after_sabah = engine.query_with_context("el5eir", Some("صباح"), 5).unwrap();
+        let after_sabah = engine
+            .query_with_context("el5eir", Some("صباح"), 5)
+            .unwrap();
         assert_eq!(after_sabah.first().map(String::as_str), Some("الخير"));
 
         let after_3amel = engine.query_with_context("eh", Some("عامل"), 5).unwrap();
         assert_eq!(after_3amel.first().map(String::as_str), Some("إيه"));
 
-        let after_salam = engine.query_with_context("3aleikom", Some("السلام"), 5).unwrap();
+        let after_salam = engine
+            .query_with_context("3aleikom", Some("السلام"), 5)
+            .unwrap();
         assert_eq!(after_salam.first().map(String::as_str), Some("عليكم"));
     }
 
@@ -1087,6 +1140,10 @@ mod tests {
         // Out-of-vocabulary proper noun / unseen Arabizi still produces Arabic via beam transducer
         let oov = engine.query("moustafa99").unwrap();
         assert!(!oov.is_empty());
-        assert!(oov[0].chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+        assert!(
+            oov[0]
+                .chars()
+                .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+        );
     }
 }

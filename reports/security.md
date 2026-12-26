@@ -1,9 +1,15 @@
-# Security & Distribution Checks — 7arf 0.2.0
+# Privacy and distribution
 
-- **Windows Defender custom scan (`dist/`):** Executed on `H:\ANTIGRAVITY\7arf\dist` (2026-12-26). Result: `found no threats`, exit `0`.
-- **SHA-256 verification (`dist/SHA256SUMS`):** All `12/12` entries rehashed and verified (`ok=12 fail=0`), including `LICENSE` and `THIRD_PARTY_LICENSES.md`.
-  - `dist/7arf-Setup-0.2.0.exe`: `bcc902a5613dc2d05870a07a6e05f3802e75d18f6eabf169f0ee4dc1452aa5bd`.
-- **PE Import Table Audit (`llvm-objdump -p`):** Verified `sevenarf64-020.dll`, `sevenarf32-020.dll`, `7arf.exe`, and `profile-trial.exe` import only standard Windows system DLLs (`kernel32`, `user32`, `dwmapi`, `gdi32`, `gdiplus`, `advapi32`, `combase`, `ole32`, `oleaut32`, `d3d11`, `dcomp`, `dwrite`, Windows UCRT). Zero external runtime DLLs, zero networking libraries (`winhttp`, `wininet`, `ws2_32`), and zero Microsoft Maren dependencies.
-- **Privacy & Isolation:** 100% offline. Zero telemetry, zero network calls, zero keystroke logging, zero executable packers or Defender exclusions. Personal vocabulary and learned choices remain local in `%LOCALAPPDATA%\7arf\vocabulary.tsv`.
-- **Protected Contexts:** The TSF service declines secure mode (`TF_TMF_SECUREMODE`) and checks `TS_SD_READONLY`, `ES_PASSWORD`, `EM_GETPASSWORDCHAR`, and `GUID_PROP_INPUTSCOPE` (`IS_PASSWORD`, `IS_PRIVATE`, PIN scopes) before composing. Masked RichEdit refusal is automated; third-party browser password inputs should still be verified interactively.
-- **Licensing & Signing:** 7arf is free, source-available, non-commercial software governed by the [7arf Non-Commercial License v1.0 (7arf-NC 1.0)](../LICENSE) (`Copyright (c) 2026 I.Y. (Nin9sKi)`). All transitive Rust dependencies in `Cargo.lock` were audited and verified to use permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `Unicode-3.0`, `Zlib`, `BSL-1.0`, `0BSD`, `CC0-1.0`, `Unlicense`) with zero copyleft (GPL/LGPL/AGPL) crates; third-party notices are preserved in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md). Builds are currently unsigned (SmartScreen warnings are possible until signed via Inno `SignTool=sevenarf` and `/DSign`).
+7arf runs its transliteration engine locally. Typing requires no network service. Vocabulary and optional learned choices stay on the device. Keep exported backups private.
+
+The input service declines secure mode and checks for read-only controls, password masks and private input scopes. Host applications differ in how they report protected input. See [compatibility](compatibility.md) for test coverage.
+
+## Installer verification
+
+Use an installer from the [7arf releases page](https://github.com/Nin9sKi/7arf/releases). If checksums accompany a release, compare the SHA-256 value for the exact file before opening it. Unsigned builds may trigger a SmartScreen warning.
+
+Setup checks the staged binaries and linguistic data against the extracted package. It verifies both COM registry views, the installed engine and the Windows input profile. Setup diagnostics record operations and error codes. They may include local file paths. Remove personal information before sharing any log excerpt.
+
+## Licensing
+
+The [7arf Non-Commercial License](../LICENSE) governs 7arf. Third-party components retain their own terms as listed in the [notices](../THIRD_PARTY_LICENSES.md).
