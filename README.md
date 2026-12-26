@@ -19,6 +19,11 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center">If 7arf makes your life a little easier and you'd like to support my work, a donation would mean a lot to me. No pressure, just a little love for the project! 💙</p>
+<p align="center">
+  <a href="https://paypal.me/nines9s?locale.x=en_US&amp;country.x=EG"><img alt="Support 7arf via PayPal" src="https://img.shields.io/badge/Support%20via-PayPal-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white"></a>
+</p>
+
 ---
 
 ## What is 7arf?
@@ -262,3 +267,8 @@ The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic dat
 <p align="center"><img src="assets/7arf.svg" width="32" alt="7arf"></p>
 <p align="center"><strong>Made for the way we already type.</strong><br>Type Franco. Write Arabic.</p>
 <p align="center">Created by <a href="https://github.com/Nin9sKi">Nin9sKi</a></p>
+
+<p align="center">If 7arf makes your life a little easier and you'd like to support my work, a donation would mean a lot to me. No pressure, just a little love for the project! 💙</p>
+<p align="center">
+  <a href="https://paypal.me/nines9s?locale.x=en_US&amp;country.x=EG"><img alt="Support 7arf via PayPal" src="https://img.shields.io/badge/Support%20via-PayPal-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white"></a>
+</p>
