@@ -19,6 +19,8 @@ use windows::{
 pub const SERVICE: GUID = GUID::from_u128(0xdbcc6b67_30a1_4f02_805b_9cebb039ceb3);
 pub const PROFILE: GUID = GUID::from_u128(0x68bfb768_b342_480f_936c_ecf362a62fe9);
 pub const LANG: u16 = 0x0c01;
+const UNDO_ALT_KEY: GUID = GUID::from_u128(0x7c8a1f32_4b10_4e9d_92f1_0300a1a00001);
+const UNDO_CTRLZ_KEY: GUID = GUID::from_u128(0x7c8a1f32_4b10_4e9d_92f1_0300a1a00002);
 
 /// Tracks active COM objects and server locks so `DllCanUnloadNow` returns `S_OK`
 /// as soon as Araglyph is deactivated, allowing clean DLL unloading without restarting Windows.
@@ -101,6 +103,16 @@ struct Conversion {
     original: String,
 }
 
+enum RestoreOutcome {
+    Restored(ITfRange),
+    NeedFallback,
+    NotMatched(i32),
+}
+
+fn is_bidi_mark(unit: u16) -> bool {
+    matches!(unit, 0x200E | 0x200F)
+}
+
 fn utf16_matches_written(expected: &str, actual: &[u16]) -> bool {
     let mut iter = expected.encode_utf16();
     for &unit in actual {
@@ -114,32 +126,210 @@ fn utf16_matches_written(expected: &str, actual: &[u16]) -> bool {
     iter.next().is_none()
 }
 
+fn find_bidi_suffix_start(expected: &str, actual: &[u16]) -> Option<usize> {
+    let want: Vec<u16> = expected.encode_utf16().collect();
+    if want.is_empty() {
+        return None;
+    }
+    // Strip trailing BiDi direction marks if the host inserted any after Arabic text.
+    let mut end = actual.len();
+    while end > 0 && is_bidi_mark(actual[end - 1]) {
+        end -= 1;
+    }
+    let mut wi = want.len();
+    let mut ai = end;
+    while wi > 0 {
+        if ai == 0 {
+            return None;
+        }
+        ai -= 1;
+        let u = actual[ai];
+        if is_bidi_mark(u) {
+            continue;
+        }
+        let w = want[wi - 1];
+        if u != w && !(w == 0x0020 && u == 0x00A0) {
+            return None;
+        }
+        wi -= 1;
+    }
+    Some(ai)
+}
+
+#[implement(ITfCompositionSink)]
+struct NoopCompositionSink;
+impl ITfCompositionSink_Impl for NoopCompositionSink_Impl {
+    fn OnCompositionTerminated(&self, _: u32, _: Ref<ITfComposition>) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn replace_range_text(
+    ctx: &ITfContext,
+    ec: u32,
+    probe: &ITfRange,
+    replacement: &str,
+) -> Result<ITfRange> {
+    let encoded: Vec<u16> = replacement.encode_utf16().collect();
+    unsafe {
+        if probe.SetText(ec, 0, &encoded).is_ok() {
+            return Ok(probe.clone());
+        }
+        // Strict TSF hosts (e.g. Gecko/Chromium text stores) can require an explicit
+        // composition wrapper around SetText.
+        let sink: ITfCompositionSink = NoopCompositionSink.into();
+        let comp = ctx
+            .cast::<ITfContextComposition>()?
+            .StartComposition(ec, probe, &sink)?;
+        let range = comp.GetRange()?;
+        let res = range.SetText(ec, 0, &encoded);
+        let end_res = comp.EndComposition(ec);
+        res?;
+        end_res?;
+        Ok(range)
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_fallback_undo(target_hwnd: HWND, backspaces: usize, original: String) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let raw_hwnd = target_hwnd.0 as usize;
+    let _ = std::thread::Builder::new()
+        .name("Araglyph Undo Fallback".into())
+        .spawn(move || unsafe {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            let modifiers = [
+                VK_CONTROL,
+                VK_LCONTROL,
+                VK_RCONTROL,
+                VK_MENU,
+                VK_LMENU,
+                VK_RMENU,
+                VK_SHIFT,
+                VK_LSHIFT,
+                VK_RSHIFT,
+                VK_LWIN,
+                VK_RWIN,
+            ];
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            while modifiers.iter().any(|&k| GetAsyncKeyState(k.0 as i32) < 0) {
+                if Instant::now() >= deadline || GetForegroundWindow() != hwnd {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if GetForegroundWindow() != hwnd {
+                return;
+            }
+            let utf16: Vec<u16> = original.encode_utf16().collect();
+            let mut inputs = Vec::with_capacity((backspaces + utf16.len()) * 2);
+            for _ in 0..backspaces {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_BACK,
+                            ..Default::default()
+                        },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_BACK,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            for unit in utf16 {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            ..Default::default()
+                        },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            if !inputs.is_empty() {
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            }
+        });
+}
+
+#[cfg(test)]
+fn spawn_fallback_undo(_target_hwnd: HWND, _backspaces: usize, _original: String) {}
+
 impl Conversion {
     fn replace_matching(
+        ctx: &ITfContext,
         ec: u32,
         selection: &ITfRange,
         expected: &str,
         replacement: &str,
-    ) -> Result<Option<ITfRange>> {
+        transitory: bool,
+    ) -> Result<RestoreOutcome> {
         unsafe {
             let units = expected.encode_utf16().count();
             if units == 0 {
-                return Ok(None);
+                return Ok(RestoreOutcome::NotMatched(0x33));
             }
             let probe = selection.Clone()?;
             let mut moved = 0;
             probe.ShiftStart(ec, -(units as i32), &mut moved, std::ptr::null())?;
-            if moved != -(units as i32) {
-                return Ok(None);
+            if moved == 0 || (transitory && (-moved) < units as i32) {
+                return Ok(RestoreOutcome::NeedFallback);
             }
-            let mut text = vec![0u16; units];
-            let mut n = 0;
-            probe.GetText(ec, 0, &mut text, &mut n)?;
-            if n as usize != units || !utf16_matches_written(expected, &text) {
-                return Ok(None);
+            if moved == -(units as i32) {
+                let mut text = vec![0u16; units];
+                let mut n = 0;
+                probe.GetText(ec, 0, &mut text, &mut n)?;
+                if n as usize == units && utf16_matches_written(expected, &text) {
+                    let replaced = replace_range_text(ctx, ec, &probe, replacement)?;
+                    return Ok(RestoreOutcome::Restored(replaced));
+                }
             }
-            probe.SetText(ec, 0, &replacement.encode_utf16().collect::<Vec<_>>())?;
-            Ok(Some(probe))
+            // Retry with a slightly wider window in case the host inserted BiDi marks (LRM/RLM).
+            let wide = (units + 3).min(64);
+            let wide_probe = selection.Clone()?;
+            let mut wide_moved = 0;
+            wide_probe.ShiftStart(ec, -(wide as i32), &mut wide_moved, std::ptr::null())?;
+            let avail = (-wide_moved).max(0) as usize;
+            if avail >= units {
+                let mut buf = vec![0u16; avail];
+                let mut n = 0;
+                wide_probe.GetText(ec, 0, &mut buf, &mut n)?;
+                let slice = &buf[..n as usize];
+                if let Some(skip) = find_bidi_suffix_start(expected, slice) {
+                    if skip > 0 {
+                        let mut fwd = 0;
+                        wide_probe.ShiftStart(ec, skip as i32, &mut fwd, std::ptr::null())?;
+                        if fwd != skip as i32 {
+                            return Ok(RestoreOutcome::NotMatched(0x33));
+                        }
+                    }
+                    let replaced = replace_range_text(ctx, ec, &wide_probe, replacement)?;
+                    return Ok(RestoreOutcome::Restored(replaced));
+                }
+            }
+            Ok(RestoreOutcome::NotMatched(0x33))
         }
     }
 
@@ -149,13 +339,13 @@ impl Conversion {
         ec: u32,
         selection: &ITfRange,
         explicit: bool,
-    ) -> Result<Option<ITfRange>> {
+    ) -> Result<RestoreOutcome> {
         unsafe {
             let same_context = ctx == &self.context
                 || (self.window.is_some()
                     && crate::popup::editor_window(ctx) == self.window);
             if !same_context || !selection.IsEmpty(ec)?.as_bool() {
-                return Ok(None);
+                return Ok(RestoreOutcome::NotMatched(0x31));
             }
             let transitory = ctx
                 .GetStatus()
@@ -172,25 +362,39 @@ impl Conversion {
                         selection.IsEqualEnd(ec, end, TF_ANCHOR_END),
                         Ok(eq) if !eq.as_bool()
                     ) {
-                        return Ok(None);
+                        return Ok(RestoreOutcome::NotMatched(0x32));
                     }
                 }
             }
-            if let Some(restored) =
-                Self::replace_matching(ec, selection, &self.written, &self.original)?
-            {
-                return Ok(Some(restored));
+            match Self::replace_matching(
+                ctx,
+                ec,
+                selection,
+                &self.written,
+                &self.original,
+                transitory,
+            )? {
+                RestoreOutcome::Restored(r) => return Ok(RestoreOutcome::Restored(r)),
+                RestoreOutcome::NeedFallback => return Ok(RestoreOutcome::NeedFallback),
+                RestoreOutcome::NotMatched(_) => {}
             }
             if self.written.ends_with(' ') && self.original.ends_with(' ') {
                 let trimmed_written = self.written.trim_end_matches(' ');
                 let trimmed_original = self.original.trim_end_matches(' ');
-                if let Some(restored) =
-                    Self::replace_matching(ec, selection, trimmed_written, trimmed_original)?
-                {
-                    return Ok(Some(restored));
+                match Self::replace_matching(
+                    ctx,
+                    ec,
+                    selection,
+                    trimmed_written,
+                    trimmed_original,
+                    transitory,
+                )? {
+                    RestoreOutcome::Restored(r) => return Ok(RestoreOutcome::Restored(r)),
+                    RestoreOutcome::NeedFallback => return Ok(RestoreOutcome::NeedFallback),
+                    RestoreOutcome::NotMatched(_) => {}
                 }
             }
-            Ok(None)
+            Ok(RestoreOutcome::NotMatched(0x33))
         }
     }
 }
@@ -198,6 +402,8 @@ impl Conversion {
 #[derive(Default)]
 struct State {
     undo: RefCell<Option<Conversion>>,
+    preserved_undo: RefCell<Option<(u32, bool, bool)>>,
+    keystroke_mgr: RefCell<Option<ITfKeystrokeMgr>>,
     prev_arabic: RefCell<Option<(ITfContext, String)>>,
     pause_notice: RefCell<Option<Popup>>,
     bypass: Cell<bool>,
@@ -206,6 +412,79 @@ struct State {
     word: RefCell<Option<Word>>,
     busy: Cell<bool>,
     worker: RefCell<Option<Worker>>,
+}
+
+const UNDO_DESC: &[u16] = &[b'U' as u16, b'n' as u16, b'd' as u16, b'o' as u16];
+
+impl State {
+    fn unpreserve_undo(&self) {
+        let Some((undo_vk, has_alt, has_ctrlz)) = self.preserved_undo.take() else {
+            return;
+        };
+        let Some(mgr) = self.keystroke_mgr.borrow().clone() else {
+            return;
+        };
+        unsafe {
+            if has_alt {
+                let pk_alt = TF_PRESERVEDKEY {
+                    uVKey: undo_vk,
+                    uModifiers: TF_MOD_CONTROL | TF_MOD_ALT,
+                };
+                let _ = mgr.UnpreserveKey(&UNDO_ALT_KEY, &pk_alt);
+            }
+            if has_ctrlz {
+                let pk_z = TF_PRESERVEDKEY {
+                    uVKey: VK_Z.0 as u32,
+                    uModifiers: TF_MOD_CONTROL,
+                };
+                let _ = mgr.UnpreserveKey(&UNDO_CTRLZ_KEY, &pk_z);
+            }
+        }
+    }
+
+    fn set_undo(&self, conversion: Conversion) {
+        self.unpreserve_undo();
+        self.undo.replace(Some(conversion));
+        crate::config::status("Undo", HRESULT(0x01));
+        let tid = self.client.get();
+        let Some(mgr) = self.keystroke_mgr.borrow().clone() else {
+            return;
+        };
+        if tid == 0 {
+            return;
+        }
+        let undo_vk = crate::config::number("UndoKey", 85);
+        unsafe {
+            let pk_alt = TF_PRESERVEDKEY {
+                uVKey: undo_vk,
+                uModifiers: TF_MOD_CONTROL | TF_MOD_ALT,
+            };
+            let alt_ok = mgr
+                .PreserveKey(tid, &UNDO_ALT_KEY, &pk_alt, UNDO_DESC)
+                .is_ok();
+            let pk_z = TF_PRESERVEDKEY {
+                uVKey: VK_Z.0 as u32,
+                uModifiers: TF_MOD_CONTROL,
+            };
+            let z_ok = mgr
+                .PreserveKey(tid, &UNDO_CTRLZ_KEY, &pk_z, UNDO_DESC)
+                .is_ok();
+            if alt_ok || z_ok {
+                self.preserved_undo.replace(Some((undo_vk, alt_ok, z_ok)));
+            }
+        }
+    }
+
+    fn take_undo(&self) -> Option<Conversion> {
+        let conv = self.undo.take();
+        self.unpreserve_undo();
+        conv
+    }
+
+    fn clear_undo(&self) {
+        self.undo.take();
+        self.unpreserve_undo();
+    }
 }
 #[implement(ITfTextInputProcessorEx, ITfKeyEventSink)]
 #[derive(Default)]
@@ -246,6 +525,8 @@ impl ITfTextInputProcessor_Impl for Service_Impl {
     }
     fn Deactivate(&self) -> Result<()> {
         self.end_word();
+        self.state.clear_undo();
+        self.state.keystroke_mgr.take();
         self.state.worker.take();
         let mgr = self.manager.take();
         if let Some(m) = mgr {
@@ -269,6 +550,7 @@ impl ITfTextInputProcessorEx_Impl for Service_Impl {
             mgr.AdviseKeyEventSink(id, &sink, true)
                 .map_err(|e| Error::new(e.code(), "AdviseKeyEventSink"))?
         }
+        self.state.keystroke_mgr.replace(Some(mgr.clone()));
         self.manager.replace(Some(mgr));
         self.tid.set(id);
         self.state.client.set(id);
@@ -440,7 +722,7 @@ impl Service_Impl {
         Ok(false)
     }
     fn end_word(&self) {
-        self.state.undo.take();
+        self.state.clear_undo();
         self.state.prev_arabic.take();
         self.state.pause_notice.take();
         self.state.bypass.set(false);
@@ -478,7 +760,7 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         if !matches!(key, Some(Key::Undo(_)))
             && !matches!(w.0, 16..=18 | 20 | 160..=165 | 229 | 231)
         {
-            self.state.undo.take();
+            self.state.clear_undo();
         }
         if key.is_none() && !matches!(w.0, 16..=18 | 20 | 160..=165 | 229 | 231) {
             self.state.prev_arabic.take();
@@ -590,8 +872,38 @@ impl ITfKeyEventSink_Impl for Service_Impl {
     fn OnKeyUp(&self, _: Ref<ITfContext>, w: WPARAM, _: LPARAM) -> Result<BOOL> {
         Ok(self.eaten.borrow_mut().remove(&w.0).into())
     }
-    fn OnPreservedKey(&self, _: Ref<ITfContext>, _: *const GUID) -> Result<BOOL> {
-        Ok(false.into())
+    fn OnPreservedKey(&self, ctx: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+        if rguid.is_null() || self.tid.get() == 0 || self.state.busy.get() {
+            return Ok(false.into());
+        }
+        let guid = unsafe { *rguid };
+        let explicit = if guid == UNDO_ALT_KEY {
+            true
+        } else if guid == UNDO_CTRLZ_KEY {
+            false
+        } else {
+            return Ok(false.into());
+        };
+        if self.state.undo.borrow().is_none() {
+            self.state.unpreserve_undo();
+            return Ok(false.into());
+        }
+        let focused = ctx.is_null().then(|| self.focused_context()).flatten();
+        let Some(context) = ctx.as_ref().or(focused.as_ref()) else {
+            self.state.clear_undo();
+            return Ok(false.into());
+        };
+        match self.edit(context, Key::Undo(explicit)) {
+            Ok(consumed) => {
+                self.state.unpreserve_undo();
+                Ok(consumed.into())
+            }
+            Err(error) => {
+                self.state.clear_undo();
+                crate::config::status("Edit", error.code());
+                Ok(false.into())
+            }
+        }
     }
 }
 fn english_char(vk: usize, shift: bool, caps: bool) -> Option<char> {
@@ -896,7 +1208,7 @@ impl ITfEditSession_Impl for Edit_Impl {
             // The edit cookie is valid only in the document that granted it.
             current = None;
             self.state.prev_arabic.take();
-            self.state.undo.take();
+            self.state.clear_undo();
         }
         if self.key == Key::Leave {
             self.state.prev_arabic.take();
@@ -912,7 +1224,7 @@ impl ITfEditSession_Impl for Edit_Impl {
         });
         if field == Field::Protected {
             self.state.prev_arabic.take();
-            self.state.undo.take();
+            self.state.clear_undo();
             if let Some(w) = current {
                 unsafe { w.composition.EndComposition(ec)? }
             }
@@ -959,17 +1271,47 @@ impl ITfEditSession_Impl for Edit_Impl {
             if let Key::Undo(explicit) = self.key
                 && current.is_none()
             {
-                let conversion = self.state.undo.take();
-                if let Some(last) = conversion
-                    && let Some(restored) = last.restore(ctx, ec, &sel, explicit)?
-                {
-                    self.eaten.set(true);
-                    self.state.prev_arabic.take();
-                    caret(ctx, ec, restored)?;
+                let conversion = self.state.take_undo();
+                if let Some(last) = conversion {
+                    match last.restore(ctx, ec, &sel, explicit)? {
+                        RestoreOutcome::Restored(restored) => {
+                            crate::config::status(
+                                "Undo",
+                                HRESULT(if explicit { 0x20 } else { 0x21 }),
+                            );
+                            self.eaten.set(true);
+                            self.state.prev_arabic.take();
+                            caret(ctx, ec, restored)?;
+                        }
+                        RestoreOutcome::NeedFallback => {
+                            let backspaces = last.written.chars().count();
+                            let same_fg = last.window.is_some_and(|w| {
+                                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == w
+                            });
+                            if same_fg && (1..=256).contains(&backspaces) {
+                                crate::config::status(
+                                    "Undo",
+                                    HRESULT(if explicit { 0x22 } else { 0x23 }),
+                                );
+                                self.eaten.set(true);
+                                self.state.prev_arabic.take();
+                                spawn_fallback_undo(
+                                    last.window.unwrap(),
+                                    backspaces,
+                                    last.original,
+                                );
+                            } else {
+                                crate::config::status("Undo", HRESULT(0x34));
+                            }
+                        }
+                        RestoreOutcome::NotMatched(code) => {
+                            crate::config::status("Undo", HRESULT(code));
+                        }
+                    }
                 }
                 return Ok(());
             }
-            self.state.undo.take();
+            self.state.clear_undo();
             if let Some(w) = &current {
                 let range = w.composition.GetRange()?;
                 let mut old = [0u16; crate::LIMIT + 1];
@@ -1015,7 +1357,14 @@ impl ITfEditSession_Impl for Edit_Impl {
                             .chosen(selected)
                             .or_else(|| suffix.map(|_| (w.text.clone(), false)))
                         {
-                            let range = w.composition.GetRange()?;
+                            let Word {
+                                ctx: _,
+                                composition,
+                                text: raw_text,
+                                pending,
+                            } = w;
+                            drop(pending);
+                            let range = composition.GetRange()?;
                             let mut written = top.clone();
                             if let Some(c) = suffix {
                                 let out_ch = if is_arabic && crate::config::arabic_punctuation() {
@@ -1039,7 +1388,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                                 && crate::config::number("Learn", 0) != 0
                             {
                                 if let Some(worker) = self.state.worker.borrow().as_ref() {
-                                    worker.learn(&w.text, &top);
+                                    worker.learn(&raw_text, &top);
                                 }
                             }
                             let history = self.state.prev_arabic.take();
@@ -1056,21 +1405,21 @@ impl ITfEditSession_Impl for Edit_Impl {
                                 };
                                 self.state.prev_arabic.replace(Some((ctx.clone(), next)));
                             }
-                            w.composition.EndComposition(ec)?;
-                            if top != w.text {
-                                let mut original = w.text.clone();
+                            composition.EndComposition(ec)?;
+                            if top != raw_text {
+                                let mut original = raw_text;
                                 if let Some(c) = suffix {
                                     original.push(c);
                                 }
                                 let end = selection(ctx, ec).ok().or(fallback_end);
                                 let window = crate::popup::editor_window(ctx);
-                                self.state.undo.replace(Some(Conversion {
+                                self.state.set_undo(Conversion {
                                     context: ctx.clone(),
                                     window,
                                     end,
                                     written,
                                     original,
-                                }));
+                                });
                             }
                             return Ok(());
                         }
@@ -1133,10 +1482,12 @@ fn undo_utf16_matches_nbsp_and_exact_text() {
     let ascii: Vec<u16> = "إزيك ".encode_utf16().collect();
     let nbsp: Vec<u16> = "إزيك\u{00A0}".encode_utf16().collect();
     let other: Vec<u16> = "ازيك ".encode_utf16().collect();
+    let bidi: Vec<u16> = "abc\u{200F}إزيك\u{00A0}\u{200F}".encode_utf16().collect();
     assert!(utf16_matches_written("إزيك ", &ascii));
     assert!(utf16_matches_written("إزيك ", &nbsp));
     assert!(!utf16_matches_written("إزيك ", &other));
     assert!(!utf16_matches_written("إزيك ", &ascii[..ascii.len() - 1]));
+    assert_eq!(find_bidi_suffix_start("إزيك ", &bidi), Some(4));
 }
 
 #[test]
@@ -2178,6 +2529,31 @@ fn isolated_optional_features_richedit() {
                     pump(12);
                     let n = GetWindowTextW(hwnd, &mut text);
                     assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected_franco);
+                }
+
+                // Verify OnPreservedKey directly restores both UNDO_ALT_KEY (Ctrl+Alt+Z)
+                // and UNDO_CTRLZ_KEY (Ctrl+Z), as delivered by Windows TSF in WinUI 3 / browsers.
+                for &guid in &[UNDO_ALT_KEY, UNDO_CTRLZ_KEY] {
+                    SetWindowTextW(hwnd, w!(""))?;
+                    for &vk in &[
+                        b'E' as usize,
+                        b'Z' as usize,
+                        b'A' as usize,
+                        b'Y' as usize,
+                        b'A' as usize,
+                        b'K' as usize,
+                        32usize,
+                    ] {
+                        press(vk, false, false)?;
+                    }
+                    assert!(
+                        sink.OnPreservedKey(&ctx, &guid)?.as_bool(),
+                        "OnPreservedKey failed for undo"
+                    );
+                    let n = GetWindowTextW(hwnd, &mut text);
+                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "ezayak ");
+                    // Second invocation after undo was consumed must pass through (false).
+                    assert!(!sink.OnPreservedKey(&ctx, &guid)?.as_bool());
                 }
 
                 // Per-app pause/resume via Ctrl+Alt+F10 (VK 121)
