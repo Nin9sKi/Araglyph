@@ -47,6 +47,35 @@ The goal is simple: make Arabic typing feel natural for people who already think
 
 These examples illustrate the intended conversion. Suggestions can vary with context, spelling and personal vocabulary.
 
+## Getting started
+
+### Requirements
+
+- Windows 10 or Windows 11, x64, for the desktop application and installer.
+- No Microsoft Maren installation or external transliteration service required.
+- No internet connection required for normal typing.
+
+### Installation
+
+1. Visit the [Releases page](https://github.com/Nin9sKi/7arf/releases) and check whether a tested installer is available.
+2. Download and run the installer if one is published. Otherwise, see the source build instructions below.
+3. Select **7arf** from the Windows input switcher (`Win + Space`).
+4. Open a supported text field, type a Franco word and choose an Arabic suggestion.
+
+Unsigned installers may trigger Windows SmartScreen. Only use trusted release files and verify published checksums where available.
+
+> **Development status:** Version 0.2.0 is the current source version in this repository. Clean-machine installation, registered-profile activation, upgrades, uninstall and broad third-party application compatibility require further live validation. See [TEST_STATUS.md](TEST_STATUS.md) for the recorded test scope. A source release does not imply that a production-ready installer is available.
+
+## License
+
+7arf is **free, source-available, non-commercial software** distributed under the [7arf Non-Commercial License v1.0 (7arf-NC 1.0)](LICENSE).
+
+Personal use, source inspection, non-commercial modification and qualifying non-commercial redistribution are permitted subject to the license. Commercial use, business use, resale, monetization and commercial integration require prior written authorization from the copyright holder.
+
+This is not an OSI-approved open-source license. Previously granted license rights are not retroactively revoked. Independent third-party components retain their respective licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+**Copyright © 2026 I.Y. (Nin9sKi). All rights reserved.**
+
 ## Features
 
 ### Intelligent transliteration
@@ -86,25 +115,6 @@ These examples illustrate the intended conversion. Suggestions can vary with con
 - Optional removal of personal data during uninstall.
 - Designed to avoid forced Windows restarts.
 
-## Getting started
-
-### Requirements
-
-- Windows 10 or Windows 11, x64, for the desktop application and installer.
-- No Microsoft Maren installation or external transliteration service required.
-- No internet connection required for normal typing.
-
-### Installation
-
-1. Visit the [Releases page](https://github.com/Nin9sKi/7arf/releases) and check whether a tested installer is available.
-2. Download and run the installer if one is published. Otherwise, see the source build instructions below.
-3. Select **7arf** from the Windows input switcher (`Win + Space`).
-4. Open a supported text field, type a Franco word and choose an Arabic suggestion.
-
-Unsigned installers may trigger Windows SmartScreen. Only use trusted release files and verify published checksums where available.
-
-> **Development status:** Version 0.2.0 is the current source version in this repository. Clean-machine installation, registered-profile activation, upgrades, uninstall and broad third-party application compatibility require further live validation. See [TEST_STATUS.md](TEST_STATUS.md) for the recorded test scope. A source release does not imply that a production-ready installer is available.
-
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -131,6 +141,24 @@ Shortcuts can be customized in the desktop application. See the [User Guide](USE
 Personal vocabulary and settings remain on the device. Password fields are excluded from composition. Optional learning and custom vocabulary can be managed from the settings application.
 
 See the [security report](reports/security.md) for technical details.
+
+## Feedback and contributions
+
+Franco has no single standardized spelling system. Feedback from native Arabic speakers is particularly valuable for improving vocabulary, regional expressions and transliteration accuracy.
+
+Use [GitHub Issues](https://github.com/Nin9sKi/7arf/issues) to report incorrect suggestions, installation problems, compatibility issues or feature requests. Include your Windows version, 7arf version and a reproducible example where possible. Avoid including private typed text or personal vocabulary in diagnostic reports.
+
+Non-commercial community contributions are welcome under the project's license terms.
+
+## Documentation
+
+- [User Guide](USER_GUIDE.md)
+- [Architecture](reports/architecture.md)
+- [Compatibility](reports/compatibility.md)
+- [Performance](reports/performance.md)
+- [Security](reports/security.md)
+- [Verification and Test Status](TEST_STATUS.md)
+- [Changelog](CHANGELOG.md)
 
 ## Under the hood
 
@@ -228,34 +256,6 @@ The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic dat
 ├── Cargo.toml
 └── LICENSE
 ```
-
-## Documentation
-
-- [User Guide](USER_GUIDE.md)
-- [Architecture](reports/architecture.md)
-- [Compatibility](reports/compatibility.md)
-- [Performance](reports/performance.md)
-- [Security](reports/security.md)
-- [Verification and Test Status](TEST_STATUS.md)
-- [Changelog](CHANGELOG.md)
-
-## Feedback and contributions
-
-Franco has no single standardized spelling system. Feedback from native Arabic speakers is particularly valuable for improving vocabulary, regional expressions and transliteration accuracy.
-
-Use [GitHub Issues](https://github.com/Nin9sKi/7arf/issues) to report incorrect suggestions, installation problems, compatibility issues or feature requests. Include your Windows version, 7arf version and a reproducible example where possible. Avoid including private typed text or personal vocabulary in diagnostic reports.
-
-Non-commercial community contributions are welcome under the project's license terms.
-
-## License
-
-7arf is **free, source-available, non-commercial software** distributed under the [7arf Non-Commercial License v1.0 (7arf-NC 1.0)](LICENSE).
-
-Personal use, source inspection, non-commercial modification and qualifying non-commercial redistribution are permitted subject to the license. Commercial use, business use, resale, monetization and commercial integration require prior written authorization from the copyright holder.
-
-This is not an OSI-approved open-source license. Previously granted license rights are not retroactively revoked. Independent third-party components retain their respective licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-
-**Copyright © 2026 I.Y. (Nin9sKi). All rights reserved.**
 
 ---
 
