@@ -1,69 +1,264 @@
-# 7arf
-**Type Franco. Write Arabic.**
+<p align="center">
+  <img src="assets/7arf.svg" alt="7arf logo" width="112" height="112">
+</p>
 
-A completely standalone, independent, free, source-available, non-commercial Windows 10 & Windows 11 Franco-Arabic Text Services Framework (TSF) input method and GPU-accelerated desktop app written in Rust with **GPUI**, **GPUI Component**, **Lucide icons**, and **windows-rs**.
+<h1 align="center">7arf | حرف</h1>
+<p align="center"><strong>Type Franco. Write Arabic.</strong></p>
+<p align="center">A native, offline Franco-Arabic input method for Windows.</p>
+<p align="center">
+  <img alt="Version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-00B8D9">
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-native-orange">
+  <img alt="Offline" src="https://img.shields.io/badge/engine-offline-2EA44F">
+  <a href="LICENSE"><img alt="Non-commercial license" src="https://img.shields.io/badge/license-7arf--NC%201.0-00B8D9"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/Nin9sKi/7arf/releases">Releases</a> ·
+  <a href="USER_GUIDE.md">User Guide</a> ·
+  <a href="https://github.com/Nin9sKi/7arf/issues">Report an Issue</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-**100% self-contained & offline:** 7arf includes its own native Rust Arabizi transliteration engine, built-in Arabic lexicon (`data/lexicon.tsv`), and context-aware bigram model (`data/bigrams.tsv`). It has **zero dependency on Microsoft Maren**, requires no pre-installed Windows Arabic language pack, and requires no internet connection.
+---
 
-Copyright (c) 2026 **I.Y. (Nin9sKi)** ([https://github.com/Nin9sKi](https://github.com/Nin9sKi)). All rights reserved.  
-Licensed under the **[7arf Non-Commercial License v1.0 (7arf-NC 1.0)](LICENSE)** *(free, source-available, non-commercial software — not an OSI-approved open-source license; commercial use requires prior written authorization)*.
+## What is 7arf?
 
-## Key Features
-- **Standalone Native Rust Engine (`src/engine.rs`):** Sub-millisecond offline transliteration covering Egyptian Arabic, Modern Standard Arabic, and Levantine/Gulf colloquial vocabulary, common Arabizi spelling variations, morphological prefix/suffix composition, weighted phonetic beam search for unseen words, and context-aware next-word ranking.
-- **Native Windows 10 & 11 TSF Input Method (32-bit & 64-bit):** Independent CLSID & profile GUID with modern Immersive/Windows Search support (`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`), zero keyboard hooks or clipboard hacks, clean `Enter`/`Tab`/`Esc`/`Space`/arrow key event consumption (never accidentally submits browser search forms), and automatic minimal profile registration even on English-only Windows installations.
-- **Smooth Anti-Aliased Candidate Menu (`src/popup.rs`):** Flicker-free double-buffered GDI+ & Windows 11 DWM rounded popup, adjustable suggestion count (3–9), `F1–F9` or `Alt + 1–9` shortcuts, Arabic punctuation support (`؟ ، ؛`), and an **always-visible pinned English/Latin word row at the bottom** (`Esc · word · ENG`) in case you forgot 7arf was on.
-- **GPU-Accelerated GPUI Desktop App (`7arf.exe`):** Unified **7arf** cyan wordmark, Windows 11 Mica translucency, custom frameless title bar with native Snap Layouts, automatic System / Light / Dark themes, live Arabic popup & floating badge previews, inline live Franco tester, custom vocabulary editor with Quick Add and learned-choice reset, shortcut rebinding, and structured diagnostics & repair.
-- **Clean Upgrade & Restart-Free Uninstall:** Installs directly over older versions preserving preferences and vocabulary, cleanly unloads DLLs via reference-counted `DllCanUnloadNow`, switches off 7arf before unregistering, inspects locks via Windows Restart Manager, and removes cleanly without forcing a Windows restart.
-- **Private & Offline:** Zero telemetry, zero network requests, zero typed-text logging, and automatic password-field protection.
+**7arf** (حرف, Arabic for *letter*) is a Windows input method that converts Franco-Arabic, also known as Arabizi, into Arabic script as you type.
 
-## Building from Source (App + Windows Installer)
-Requires Windows 10/11 x64, Rust `1.101.0` (`stable-x86_64-pc-windows-gnu` with `i686-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets), LLVM-MinGW UCRT, and [Inno Setup 6](https://jrsoftware.org/isinfo.php). Visual Studio and the Windows SDK are **not** required (`tools/fxc_shim.rs` compiles Direct3D 11 shaders via Windows' built-in `d3dcompiler_47.dll`).
+Franco is a familiar way of writing Arabic using Latin letters and numbers, particularly in Egypt. Instead of changing how you type or memorizing an Arabic keyboard layout, 7arf lets you write naturally and select the Arabic words you intended.
+
+Unlike a website or a standalone text converter, 7arf integrates directly into the Windows input system through the native Text Services Framework (TSF). Switch to 7arf, type Franco, and insert Arabic directly into supported applications.
+
+## Why 7arf exists
+
+Microsoft Maren once offered a convenient way to type Arabic using Latin characters. After its discontinuation, the experience it provided became increasingly difficult to find on modern Windows systems.
+
+7arf was created to bring that convenience back through an independent, modern implementation built in Rust. It is not an official Microsoft product, a Maren patch, or a wrapper around its engine. Version 0.2.0 includes its own transliteration engine and linguistic resources.
+
+The goal is simple: make Arabic typing feel natural for people who already think and type in Franco.
+
+## See it in action
+
+| Type in Franco | Arabic output |
+| --- | --- |
+| `ezayak` | إزيك |
+| `saba7 el5eir` | صباح الخير |
+| `welketab` | والكتاب |
+
+These examples illustrate the intended conversion. Suggestions can vary with context, spelling and personal vocabulary.
+
+## Features
+
+### Intelligent transliteration
+
+- Built-in Egyptian Arabic, Modern Standard Arabic and colloquial Arabic vocabulary.
+- Support for common Franco spelling variations and numeric letter substitutions.
+- Phonetic and consonant matching, Arabic prefix and suffix composition, and weighted beam search for unfamiliar words.
+- Context-aware ranking and next-word suggestions.
+- Adjustable candidate count from 3 to 9.
+- Optional Arabic punctuation conversion (`?` → `؟`, `,` → `،`, `;` → `؛`).
+- A permanently visible English/Latin candidate to keep the original typed word.
+- Optional personalization, custom vocabulary, vocabulary backup and learned-choice reset.
+
+### Native Windows integration
+
+- Windows Text Services Framework integration with 32-bit and 64-bit input service DLLs.
+- Independent Windows input profile, designed to work without downloading additional Arabic language packs.
+- Keyboard and mouse candidate selection without taking focus from the active application.
+- Composition-aware Enter, Tab and Escape handling designed to prevent unintended form submissions.
+- URL protection, password-field protection and normal shortcut passthrough.
+- Floating language indicator and system tray controls.
+
+### Modern desktop application
+
+- GPU-accelerated GPUI interface written in Rust.
+- System, Light and Dark themes, with Windows 11 Mica support.
+- Live Franco typing tester and candidate menu previews.
+- Custom vocabulary editor with Quick Add.
+- Configurable keyboard shortcuts and floating indicator.
+- Diagnostics and repair tools for the engine and Windows input registration.
+
+### Installation and maintenance
+
+- Self-contained installer with bundled linguistic resources.
+- Designed for in-place upgrades that preserve preferences and vocabulary.
+- Windows Restart Manager integration for detecting locked files.
+- Optional removal of personal data during uninstall.
+- Designed to avoid forced Windows restarts.
+
+## Getting started
+
+### Requirements
+
+- Windows 10 or Windows 11, x64, for the desktop application and installer.
+- No Microsoft Maren installation or external transliteration service required.
+- No internet connection required for normal typing.
+
+### Installation
+
+1. Visit the [Releases page](https://github.com/Nin9sKi/7arf/releases) and check whether a tested installer is available.
+2. Download and run the installer if one is published. Otherwise, see the source build instructions below.
+3. Select **7arf** from the Windows input switcher (`Win + Space`).
+4. Open a supported text field, type a Franco word and choose an Arabic suggestion.
+
+Unsigned installers may trigger Windows SmartScreen. Only use trusted release files and verify published checksums where available.
+
+> **Development status:** Version 0.2.0 is the current source version in this repository. Clean-machine installation, registered-profile activation, upgrades, uninstall and broad third-party application compatibility require further live validation. See [TEST_STATUS.md](TEST_STATUS.md) for the recorded test scope. A source release does not imply that a production-ready installer is available.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Win + Space` | Switch Windows input methods |
+| `Space`, `Enter`, `Tab` | Commit the selected suggestion during composition |
+| `↑` / `↓` | Navigate suggestions |
+| `F1`–`F9` | Select a numbered candidate |
+| `Alt + 1`–`9` | Select a candidate when enabled |
+| `Esc` | Keep the original Latin word during composition |
+| `Ctrl + Alt + B` | English bypass for one word |
+| `Ctrl + Alt + U` | Undo the most recent conversion |
+| `Ctrl + Alt + S` | Open settings |
+| `Ctrl + Alt + I` | Toggle floating indicator |
+| `Ctrl + Alt + E` | Toggle 7arf |
+| `Ctrl + Alt + K` | Switch between English and 7arf |
+
+Shortcuts can be customized in the desktop application. See the [User Guide](USER_GUIDE.md) for more details.
+
+## Privacy by design
+
+7arf is designed to process text locally. Its transliteration engine does not depend on cloud APIs, online accounts or remote inference. The project documents no telemetry or keystroke logging, and personalization is disabled by default.
+
+Personal vocabulary and settings remain on the device. Password fields are excluded from composition. Optional learning and custom vocabulary can be managed from the settings application.
+
+See the [security report](reports/security.md) for technical details.
+
+## Under the hood
+
+7arf combines a native Rust transliteration engine with Windows TSF and a GPUI desktop companion. Candidate generation uses dictionary lookup, phonetic matching, morphological composition and weighted beam search, followed by contextual reranking.
+
+```mermaid
+flowchart LR
+    A[Franco input] --> B[Windows TSF]
+    B --> C[Rust engine]
+    D[Lexicon and bigrams] --> C
+    C --> E[Ranked suggestions]
+    E --> F[Arabic text]
+```
+
+### Technology stack
+
+- **Rust 2024 edition** — core engine and native application logic.
+- **windows-rs** — Windows APIs and TSF integration.
+- **GPUI / GPUI Component** — GPU-accelerated desktop interface.
+- **GDI+ / DWM** — native candidate popup rendering.
+- **Lucide** — interface icons.
+- **Inno Setup 6** — Windows installer.
+
+### Recorded engine benchmarks
+
+The repository's [test report](TEST_STATUS.md) records the following offline benchmark results for version 0.2.0 using a 160-query corpus:
+
+| Metric | x64 | x86 |
+| --- | ---: | ---: |
+| Engine initialization | 8.19 ms | 9.14 ms |
+| Median query latency | 10 µs | 15 µs |
+| 95th percentile latency | 44 µs | 63 µs |
+| Maximum query latency | 110 µs | 137 µs |
+| Empty results | 0 | 0 |
+
+The reported engine data includes 1,553 entries, 5,119 variants and 335 context pairs. These are engine-only measurements from the documented test environment, not guarantees of end-to-end latency or accuracy on every machine.
+
+## Build from source
+
+The documented build environment uses Windows x64, Rust 1.101.0, LLVM-MinGW UCRT and [Inno Setup 6](https://jrsoftware.org/isinfo.php). The build scripts use GNU LLVM targets and the included shader compiler shim rather than requiring Visual Studio or the Windows SDK.
+
+Clone the repository:
 
 ```powershell
-# 1. Install the Rust toolchain targets (first time only)
-rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target i686-pc-windows-gnullvm,x86_64-pc-windows-gnullvm
+git clone https://github.com/Nin9sKi/7arf.git
+cd 7arf
+```
 
-# 2. Fetch crates and build binaries, tests, and the installer (dist\7arf-Setup-0.2.0.exe)
+Install the required Rust toolchain and targets:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target i686-pc-windows-gnullvm,x86_64-pc-windows-gnullvm
+```
+
+Configure LLVM-MinGW and Inno Setup as expected by [scripts/env.ps1](scripts/env.ps1) and [scripts/build.ps1](scripts/build.ps1), then build:
+
+```powershell
 .\scripts\build.ps1 -Fetch
 ```
 
-For subsequent offline builds:
+For subsequent builds with cached dependencies:
+
 ```powershell
 .\scripts\build.ps1
 ```
 
-To also run interactive Windows RichEdit TSF tests (Enter/Tab/Esc/Space/arrow/popup/context/punctuation):
+To include the native Windows RichEdit TSF integration tests:
+
 ```powershell
 .\scripts\build.ps1 -Interactive
 ```
 
-## Project Layout
-- `src/engine.rs` — Standalone Rust Arabizi transliteration engine (exact, phonetic skeleton, consonant skeleton, morphological segmentation, beam search, context bigrams)
-- `data/lexicon.tsv`, `data/bigrams.tsv` — Built-in Arabic lexicon & context-pair transitions (7arf-NC 1.0)
-- `src/tsf.rs`, `src/popup.rs`, `src/worker.rs` — Native 32-bit/64-bit Windows TSF service & smooth GDI+/DWM candidate menu
-- `src/ui/` — GPUI 0.3.0 + GPUI Component 1.1.0 desktop application, Lucide icons, theme & tray/floating badge shell
-- `src/maintenance.rs`, `src/bin/profile-trial.rs`, `src/bin/registered-probe.rs` — Independent TSF registration, session deactivation, Restart Manager lock inspection, and live probes
-- `installer/7arf.iss` — Complete standalone Inno Setup installer & restart-free uninstaller
+The build script generates `dist\7arf-Setup-0.2.0.exe`, binaries, linguistic data and `SHA256SUMS`. It recreates the `dist` directory, so keep any previous release artifacts elsewhere before rebuilding.
 
-## License & Copyright
-**7arf** is Copyright (c) 2026 **I.Y. (Nin9sKi)** ([https://github.com/Nin9sKi](https://github.com/Nin9sKi)). All rights reserved.
+## Project structure
 
-7arf is **free, source-available, non-commercial software** governed by the **[7arf Non-Commercial License v1.0 (7arf-NC 1.0)](LICENSE)**:
-- **Permitted:** Free personal and non-commercial use, reading/studying/modifying source code, community contributions, and free non-commercial redistribution/derivatives with intact copyright and license terms.
-- **Prohibited without prior written authorization:** Commercial or business use, selling, monetization (ads, subscriptions, sponsorships, paid features), commercial product integration, rebranded commercial resale, or removing notices/restrictions.
-
-## Third-Party Open-Source Attribution
-7arf links against independent third-party open-source projects, each remaining governed by its own permissive license (see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and `Cargo.lock`):
-- **GPUI** (`gpui`, `gpui_platform` — Apache-2.0)
-- **GPUI Component** (`gpui-component`, `gpui-kit-assets` — Apache-2.0)
-- **Lucide Icons** (ISC License — curated subset in `assets/icons/`)
-- **windows-rs** (`windows`, `windows-core` — MIT / Apache-2.0)
+```text
+7arf/
+├── assets/          Application logo and interface icons
+├── data/            Arabic lexicon and context bigrams
+├── installer/       Inno Setup installer definition
+├── reports/         Architecture, compatibility and security reports
+├── scripts/         Build and environment scripts
+├── src/
+│   ├── engine.rs    Transliteration and candidate ranking
+│   ├── tsf.rs       Native Windows input service
+│   ├── popup.rs     Candidate selection interface
+│   ├── worker.rs    Background engine work
+│   ├── vocabulary.rs Personal vocabulary management
+│   ├── maintenance.rs Registration and maintenance
+│   ├── bin/         Desktop app and diagnostic tools
+│   └── ui/          GPUI desktop interface
+├── tests/           Transliteration test corpus
+├── tools/           Build utilities
+├── Cargo.toml
+└── LICENSE
+```
 
 ## Documentation
+
 - [User Guide](USER_GUIDE.md)
 - [Architecture](reports/architecture.md)
-- [Verification & Test Status](TEST_STATUS.md)
+- [Compatibility](reports/compatibility.md)
+- [Performance](reports/performance.md)
+- [Security](reports/security.md)
+- [Verification and Test Status](TEST_STATUS.md)
 - [Changelog](CHANGELOG.md)
-- [AI Development Handover](AI_HANDOVER.md)
-- [License (7arf-NC 1.0)](LICENSE)
-- [Third-Party Licenses](THIRD_PARTY_LICENSES.md)
+
+## Feedback and contributions
+
+Franco has no single standardized spelling system. Feedback from native Arabic speakers is particularly valuable for improving vocabulary, regional expressions and transliteration accuracy.
+
+Use [GitHub Issues](https://github.com/Nin9sKi/7arf/issues) to report incorrect suggestions, installation problems, compatibility issues or feature requests. Include your Windows version, 7arf version and a reproducible example where possible. Avoid including private typed text or personal vocabulary in diagnostic reports.
+
+Non-commercial community contributions are welcome under the project's license terms.
+
+## License
+
+7arf is **free, source-available, non-commercial software** distributed under the [7arf Non-Commercial License v1.0 (7arf-NC 1.0)](LICENSE).
+
+Personal use, source inspection, non-commercial modification and qualifying non-commercial redistribution are permitted subject to the license. Commercial use, business use, resale, monetization and commercial integration require prior written authorization from the copyright holder.
+
+This is not an OSI-approved open-source license. Previously granted license rights are not retroactively revoked. Independent third-party components retain their respective licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+**Copyright © 2026 I.Y. (Nin9sKi). All rights reserved.**
+
+---
+
+<p align="center"><img src="assets/7arf.svg" width="32" alt="7arf"></p>
+<p align="center"><strong>Made for the way we already type.</strong><br>Type Franco. Write Arabic.</p>
+<p align="center">Created by <a href="https://github.com/Nin9sKi">Nin9sKi</a></p>
