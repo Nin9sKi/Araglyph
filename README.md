@@ -10,9 +10,9 @@
 <p align="center">Native Franco Arabic transliteration for Windows.</p>
 
 <p align="center">
-  <a href="release/Araglyph-Setup.exe"><img src="assets/branding/download-windows.svg" alt="Download Araglyph for Windows" width="384"></a>
+  <a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe"><img src="assets/branding/download-windows.svg" alt="Download Araglyph for Windows" width="384"></a>
 </p>
-<p align="center"><small>Windows 10 and 11 · x64 · 100% Offline · Free for personal use<br><a href="release/Araglyph-Setup.exe">Download Araglyph-Setup.exe (v0.3.0)</a> · <a href="SHA256SUMS">Verify SHA-256 Checksum</a> · <a href="#installation">Installation steps</a></small></p>
+<p align="center"><small>Windows 10 and 11 · x64 · 100% Offline · Free for personal use<br><a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe">Download latest Araglyph-Setup.exe</a> · <a href="SHA256SUMS">Verify SHA-256 Checksum</a> · <a href="#installation">Installation steps</a></small></p>
 
 <p align="center">
   <img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-00D8F0">
@@ -22,7 +22,7 @@
   <a href="LICENSE"><img alt="Non-commercial license" src="https://img.shields.io/badge/license-Araglyph--NC%201.0-00D8F0"></a>
 </p>
 <p align="center">
-  <a href="release/Araglyph-Setup.exe">Download Installer</a> ·
+  <a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe">Download Installer</a> ·
   <a href="USER_GUIDE.md">User Guide</a> ·
   <a href="https://github.com/Nin9sKi/Araglyph/issues">Report an Issue</a> ·
   <a href="CHANGELOG.md">Changelog</a>
@@ -84,7 +84,7 @@ These examples illustrate the intended conversion. Suggestions can vary with con
 
 You only need the `.exe` installer file — no GitHub account, source download, or compilation is needed.
 
-1. Click **[Download Araglyph for Windows](release/Araglyph-Setup.exe)** to download **Araglyph-Setup.exe**.
+1. Click **[Download Araglyph for Windows](https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe)** to download **Araglyph-Setup.exe**.
 2. Open **Araglyph-Setup.exe** from your Downloads folder, follow the installation instructions, and select **Finish**.
    - **Upgrading from 7arf?** Run **Araglyph-Setup.exe** directly. Setup preserves your preferences, custom vocabulary, shortcuts, and learned choices, updates your input profile to **Araglyph** without duplicates, and cleans up obsolete 7arf files safely without restarting Windows.
 3. Press **Alt + Shift** to switch to Arabic. If Windows selects the standard Arabic keyboard instead of Araglyph, press **Windows + Space** and select **Araglyph** from the available input methods.
@@ -92,7 +92,7 @@ You only need the `.exe` installer file — no GitHub account, source download, 
 
 > **Tip** · If **Alt + Shift** is disabled or you don’t see Arabic, press **Windows + Space** to select **Araglyph** directly.
 
-**Direct installer link** · [release/Araglyph-Setup.exe](release/Araglyph-Setup.exe) · Verify the SHA-256 checksum in [SHA256SUMS](SHA256SUMS) before opening. *(GitHub Releases publication is pending remote push.)*
+**Direct installer link** · [Araglyph-Setup.exe](https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe) · Verify the SHA-256 checksum in [SHA256SUMS](SHA256SUMS) before opening.
 
 Unsigned installers may trigger Windows SmartScreen. Only use trusted files and verify published checksums before running.
 
