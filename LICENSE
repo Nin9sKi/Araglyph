@@ -1,0 +1,122 @@
+7arf Non-Commercial License v1.0 (7arf-NC 1.0)
+
+Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved.
+GitHub: https://github.com/Nin9sKi
+
+IMPORTANT NOTICE:
+7arf is free, source-available, non-commercial software. This license is NOT
+the MIT License and is NOT an OSI-approved open-source license. Commercial use
+and commercial exploitation are strictly prohibited without prior written
+authorization from the Copyright Holder.
+
+1. Definitions
+   - "Software" means the first-party 7arf source code, native transliteration
+     engine, linguistic dictionaries and data files, installers, documentation,
+     and compiled binary distributions created by the Copyright Holder.
+   - "Copyright Holder" means I.Y. (Nin9sKi) (https://github.com/Nin9sKi).
+   - "Non-Commercial" means strictly personal, educational, academic, hobbyist,
+     or individual use that is not primarily intended for or directed toward
+     commercial advantage, business operations, or monetary compensation.
+   - "Commercial Use" means any use, distribution, integration, or exploitation
+     for business, enterprise, commercial, or revenue-generating purposes,
+     whether direct or indirect.
+
+2. Permitted Uses (Grant of Non-Commercial Rights)
+   Subject to the terms and conditions of this License, the Copyright Holder
+   grants you a worldwide, royalty-free, non-exclusive, revocable license to:
+   a) Use and run the Software free of charge for personal and Non-Commercial
+      purposes.
+   b) Access, inspect, and study the source code of the Software.
+   c) Modify the Software and create Non-Commercial derivative works.
+   d) Submit community bug reports, pull requests, and contributions to the
+      official 7arf project.
+   e) Redistribute unmodified or modified copies of the Software free of charge
+      solely for Non-Commercial purposes, in strict compliance with Section 4.
+
+3. Prohibited Uses (No Commercial Exploitation)
+   Without prior written authorization signed by the Copyright Holder, you may
+   NOT directly or indirectly:
+   a) Sell, rent, lease, sublicense, or commercially distribute the Software or
+      any portion of it.
+   b) Use the Software for commercial, corporate, or business purposes.
+   c) Monetize the Software or any derivative work through advertising,
+      subscriptions, sponsorships, donations gated behind features, paywalls,
+      bundled offers, or paid features.
+   d) Incorporate 7arf, its transliteration engine, its dictionaries, or any
+      substantial part of the Software into commercial products, commercial
+      applications, SaaS offerings, or paid services.
+   e) Sell, market, or commercially distribute modified, forked, or rebranded
+      versions of the Software.
+   f) Engage in any direct or indirect commercial exploitation of the Software.
+   g) Remove, obscure, or alter any copyright notice, attribution, author
+      credit, or license text contained in the Software.
+   h) Remove, weaken, relicense, or circumvent any of the non-commercial
+      restrictions or conditions of this License.
+
+4. Conditions for Redistribution and Derivative Works
+   If you redistribute the Software or distribute any Non-Commercial derivative
+   work, you MUST:
+   a) Retain the original copyright notice ("Copyright (c) 2026 I.Y. (Nin9sKi).
+      All rights reserved.") and clear attribution to I.Y. (Nin9sKi) and
+      https://github.com/Nin9sKi.
+   b) Include a complete, unmodified copy of this 7arf Non-Commercial License
+      v1.0 (7arf-NC 1.0) with every copy or distribution.
+   c) Keep all redistributed copies and derivative works subject to these same
+      non-commercial restrictions without imposing conflicting terms that
+      weaken Section 3.
+   d) Clearly mark any modified files or derivative builds with a prominent
+      notice stating that you modified the Software.
+   e) Preserve all third-party licenses and attribution notices listed in
+      THIRD_PARTY_LICENSES.md.
+
+5. Name, Logo, and Branding Protection
+   This License does NOT grant any right to use the official "7arf" name,
+   stylized cyan "7" logo, wordmark, or brand identity in a way that suggests
+   endorsement, affiliation, or official status. Modified, forked, or unofficial
+   versions must not misrepresent themselves as official 7arf releases and must
+   use a clearly distinct name or prominent unofficial fork designation.
+
+6. Community Contributions
+   Unless explicitly agreed otherwise in writing, any contribution intentionally
+   submitted by you for inclusion in the official 7arf repository is provided
+   under terms permitting the Copyright Holder to include, maintain, and
+   distribute that contribution under this License and any future version of
+   7arf.
+
+7. Third-Party Components
+   7arf includes or links against independent third-party open-source libraries
+   and icon assets (including GPUI, GPUI Component, Lucide Icons, windows-rs,
+   and Rust ecosystem crates as recorded in Cargo.lock and summarized in
+   THIRD_PARTY_LICENSES.md). Those third-party components remain governed by
+   their own respective licenses; nothing in this License restricts rights
+   granted to you by those third-party licenses.
+
+8. Prior Releases
+   This License governs the versions of 7arf distributed under it and does not
+   retroactively revoke rights validly granted under an earlier license for
+   previously distributed copies.
+
+9. Termination
+   Your rights under this License terminate automatically and immediately if
+   you fail to comply with any of its terms, including any unauthorized
+   Commercial Use or removal of notices. Upon termination, you must cease all
+   use and distribution of the Software and destroy any unauthorized copies.
+
+10. Disclaimer of Warranty
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. THE ENTIRE
+    RISK AS TO THE QUALITY AND PERFORMANCE OF THE SOFTWARE IS WITH YOU.
+
+11. Limitation of Liability
+    IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY
+    DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, CONSEQUENTIAL, OR
+    PUNITIVE DAMAGES (INCLUDING, WITHOUT LIMITATION, LOSS OF DATA, LOSS OF
+    PROFITS, OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR
+    INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+    DAMAGE.
+
+12. Reservation of Rights
+    All rights not expressly granted under this License are reserved by the
+    Copyright Holder. For commercial licensing inquiries or written
+    authorization, contact I.Y. (Nin9sKi) via https://github.com/Nin9sKi.
