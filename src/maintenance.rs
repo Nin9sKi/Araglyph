@@ -1,12 +1,13 @@
 //! Independent Windows TSF registration, profile switching, conservative COM repair,
-//! and Windows Restart Manager file-lock inspection. Zero external engine dependencies.
+//! safe 7arf-to-Araglyph user migration, and Windows Restart Manager file-lock inspection.
+//! Zero external engine dependencies.
 
 use crate::tsf::*;
 use std::{
     ffi::c_void,
     io::Write,
     os::windows::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -19,7 +20,8 @@ use windows::{
     core::*,
 };
 
-pub const DLL_VER: &str = "020";
+pub const DLL_VER: &str = "030";
+pub const PROFILE_NAME: &str = "Araglyph";
 
 thread_local! {
     static REPORT: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
@@ -70,7 +72,7 @@ pub fn run_helper(task: fn() -> Result<()>) {
     }
 }
 
-pub fn install_dir() -> Result<std::path::PathBuf> {
+fn program_files_root() -> Result<PathBuf> {
     // Both probes must resolve the native Program Files folder, including WOW64.
     let mut data = [0u16; 1024];
     let mut bytes = size_of_val(&data) as u32;
@@ -91,12 +93,20 @@ pub fn install_dir() -> Result<std::path::PathBuf> {
     }
     let root =
         String::from_utf16_lossy(&data[..data.iter().position(|&v| v == 0).unwrap_or(data.len())]);
-    Ok(std::path::PathBuf::from(root).join("7arf"))
+    Ok(PathBuf::from(root))
 }
 
-/// Add or remove 7arf's unique TIP profile in the Windows language switcher.
+pub fn install_dir() -> Result<PathBuf> {
+    Ok(program_files_root()?.join("Araglyph"))
+}
+
+pub fn legacy_install_dir() -> Result<PathBuf> {
+    Ok(program_files_root()?.join("7arf"))
+}
+
+/// Add or remove Araglyph's unique TIP profile in the Windows language switcher.
 /// Works even on Windows 10/11 installations with NO Arabic language pack installed:
-/// `InstallLayoutOrTip` adds only 7arf's single `0x0C01` profile without installing
+/// `InstallLayoutOrTip` adds only Araglyph's single `0x0C01` profile without installing
 /// extra Arabic layouts, changing the display language, or modifying existing keyboards.
 pub fn switcher(enable: bool) -> Result<()> {
     if enable {
@@ -118,7 +128,7 @@ pub fn switcher(enable: bool) -> Result<()> {
             if !update(id, u32::from(!enable)).as_bool() {
                 return Err(Error::new(
                     HRESULT(0x8004a712u32 as i32),
-                    "InstallLayoutOrTip rejected the 7arf input profile update",
+                    "InstallLayoutOrTip rejected the Araglyph input profile update",
                 ));
             }
             let applied = profiles
@@ -141,6 +151,77 @@ pub fn switcher(enable: bool) -> Result<()> {
     }
 }
 
+/// Safely migrates settings, vocabulary, shortcuts, and autostart entries from a
+/// legacy 7arf installation into Araglyph for the current user. Only removes obsolete
+/// legacy 7arf registry/data entries after verifying the migrated copies exist cleanly.
+pub fn migrate_user_data() -> Result<()> {
+    let copied_regs = crate::config::migrate_from_legacy()?;
+    let copied_files = crate::vocabulary::migrate_from_legacy()?;
+
+    // Migrate per-user Run autostart value from "7arf" to "Araglyph" if set.
+    let run_key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    unsafe {
+        let mut size = 0u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            run_key,
+            w!("7arf"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+        {
+            if let Ok(dir) = install_dir() {
+                let cmd = format!("\"{}\" --tray\0", dir.join("Araglyph.exe").display())
+                    .encode_utf16()
+                    .collect::<Vec<_>>();
+                let _ = RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    run_key,
+                    w!("Araglyph"),
+                    REG_SZ.0,
+                    Some(cmd.as_ptr().cast()),
+                    cmd.len() as u32 * 2,
+                );
+            }
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, w!("7arf"));
+        }
+
+        // Clean up obsolete HKCU\Software\7arf only after migration succeeded cleanly.
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, crate::config::LEGACY_REG_PATH);
+    }
+
+    // Remove obsolete %LOCALAPPDATA%\7arf only when every valid file has been copied safely.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let legacy_dir = PathBuf::from(&local).join("7arf");
+        let target_dir = PathBuf::from(&local).join("Araglyph");
+        if legacy_dir.is_dir() {
+            let mut all_safe = true;
+            for name in ["vocabulary.tsv", "vocabulary.previous.tsv"] {
+                let src = legacy_dir.join(name);
+                let dst = target_dir.join(name);
+                if src.is_file() {
+                    if dst.is_file() {
+                        let _ = std::fs::remove_file(&src);
+                    } else {
+                        all_safe = false;
+                    }
+                }
+            }
+            if all_safe {
+                let _ = std::fs::remove_dir(&legacy_dir);
+            }
+        }
+    }
+
+    report(&format!(
+        "Migrated user data from 7arf (registry={copied_regs}, files={copied_files})"
+    ));
+    Ok(())
+}
+
 const KEY: PCWSTR = w!(r"SOFTWARE\Classes\CLSID\{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}");
 const INPROC: PCWSTR =
     w!(r"SOFTWARE\Classes\CLSID\{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}\InprocServer32");
@@ -153,8 +234,8 @@ fn view(bits: u32) -> REG_SAM_FLAGS {
     }
 }
 
-pub fn dll(bits: u32) -> Result<std::path::PathBuf> {
-    Ok(install_dir()?.join(format!("sevenarf{bits}-{DLL_VER}.dll")))
+pub fn dll(bits: u32) -> Result<PathBuf> {
+    Ok(install_dir()?.join(format!("araglyph{bits}-{DLL_VER}.dll")))
 }
 
 pub fn missing() -> Result<Vec<u32>> {
@@ -221,8 +302,8 @@ pub fn languages() -> Result<Vec<usize>> {
 }
 
 /// Standalone preflight verification: confirms the built-in Rust transliteration
-/// engine and Windows TSF profile service are ready. Requires NO Maren and NO
-/// pre-installed Arabic language pack.
+/// engine and Windows TSF profile service are ready. Requires NO external engine
+/// and NO pre-installed Arabic language pack.
 pub fn preflight() -> Result<()> {
     step("Embedded engine", check_engine(false))?;
     unsafe {
@@ -246,7 +327,7 @@ fn check_engine(installed: bool) -> Result<()> {
     if sample.first().map(String::as_str) != Some("إزيك") {
         return Err(Error::new(
             E_FAIL,
-            "Built-in 7arf transliteration engine self-check failed",
+            "Built-in Araglyph transliteration engine self-check failed",
         ));
     }
     Ok(())
@@ -254,7 +335,7 @@ fn check_engine(installed: bool) -> Result<()> {
 
 /// Run inside the loaded DLL so a healthy probe cannot mask a broken DLL.
 #[unsafe(no_mangle)]
-pub extern "C" fn SevenarfCheckEngine() -> HRESULT {
+pub extern "C" fn AraglyphCheckEngine() -> HRESULT {
     match check_engine(true) {
         Ok(()) => S_OK,
         Err(err) => err.code(),
@@ -458,7 +539,10 @@ pub fn repair() -> Result<()> {
         let result = (|| {
             for &bits in &plan {
                 if !dll(bits)?.is_file() {
-                    return Err(Error::new(E_FAIL, "Reinstall 7arf to restore missing DLLs"));
+                    return Err(Error::new(
+                        E_FAIL,
+                        "Reinstall Araglyph to restore missing DLLs",
+                    ));
                 }
                 let mut key = HKEY::default();
                 let mut disp = REG_CREATE_KEY_DISPOSITION::default();

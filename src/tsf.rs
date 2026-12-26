@@ -21,7 +21,7 @@ pub const PROFILE: GUID = GUID::from_u128(0x68bfb768_b342_480f_936c_ecf362a62fe9
 pub const LANG: u16 = 0x0c01;
 
 /// Tracks active COM objects and server locks so `DllCanUnloadNow` returns `S_OK`
-/// as soon as 7arf is deactivated, allowing clean DLL unloading without restarting Windows.
+/// as soon as Araglyph is deactivated, allowing clean DLL unloading without restarting Windows.
 static DLL_REFS: AtomicUsize = AtomicUsize::new(0);
 
 #[implement(IClassFactory)]
@@ -76,7 +76,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
 }
 
-/// Returns `S_OK` when no 7arf COM service instances or server locks remain active,
+/// Returns `S_OK` when no Araglyph COM service instances or server locks remain active,
 /// letting Windows COM unload the in-process DLL cleanly without a reboot.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
@@ -95,38 +95,102 @@ struct Word {
 }
 struct Conversion {
     context: ITfContext,
-    end: ITfRange,
+    window: Option<HWND>,
+    end: Option<ITfRange>,
     written: String,
     original: String,
 }
 
+fn utf16_matches_written(expected: &str, actual: &[u16]) -> bool {
+    let mut iter = expected.encode_utf16();
+    for &unit in actual {
+        let Some(want) = iter.next() else {
+            return false;
+        };
+        if unit != want && !(want == 0x0020 && unit == 0x00A0) {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
 impl Conversion {
-    fn restore(&self, ctx: &ITfContext, ec: u32, selection: &ITfRange) -> Result<bool> {
+    fn replace_matching(
+        ec: u32,
+        selection: &ITfRange,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<Option<ITfRange>> {
         unsafe {
-            if ctx != &self.context
-                || !selection.IsEmpty(ec)?.as_bool()
-                || !selection
-                    .IsEqualEnd(ec, &self.end, TF_ANCHOR_END)?
-                    .as_bool()
-            {
-                return Ok(false);
+            let units = expected.encode_utf16().count();
+            if units == 0 {
+                return Ok(None);
             }
-            // Only replace the exact UTF-16 span we just wrote. A host can
-            // change the selection or normalize content between edit sessions.
-            let units = self.written.encode_utf16().count();
+            let probe = selection.Clone()?;
             let mut moved = 0;
-            selection.ShiftStart(ec, -(units as i32), &mut moved, std::ptr::null())?;
+            probe.ShiftStart(ec, -(units as i32), &mut moved, std::ptr::null())?;
             if moved != -(units as i32) {
-                return Ok(false);
+                return Ok(None);
             }
-            let mut text = vec![0; units];
+            let mut text = vec![0u16; units];
             let mut n = 0;
-            selection.GetText(ec, 0, &mut text, &mut n)?;
-            if n as usize != units || !self.written.encode_utf16().eq(text) {
-                return Ok(false);
+            probe.GetText(ec, 0, &mut text, &mut n)?;
+            if n as usize != units || !utf16_matches_written(expected, &text) {
+                return Ok(None);
             }
-            selection.SetText(ec, 0, &self.original.encode_utf16().collect::<Vec<_>>())?;
-            Ok(true)
+            probe.SetText(ec, 0, &replacement.encode_utf16().collect::<Vec<_>>())?;
+            Ok(Some(probe))
+        }
+    }
+
+    fn restore(
+        &self,
+        ctx: &ITfContext,
+        ec: u32,
+        selection: &ITfRange,
+        explicit: bool,
+    ) -> Result<Option<ITfRange>> {
+        unsafe {
+            let same_context = ctx == &self.context
+                || (self.window.is_some()
+                    && crate::popup::editor_window(ctx) == self.window);
+            if !same_context || !selection.IsEmpty(ec)?.as_bool() {
+                return Ok(None);
+            }
+            let transitory = ctx
+                .GetStatus()
+                .is_ok_and(|s| s.dwStaticFlags & TS_SS_TRANSITORY != 0);
+            // For plain Ctrl+Z in non-transitory editors, keep the end-anchor check
+            // so moving the caret elsewhere falls through to the app's own Ctrl+Z.
+            // For the explicit undo shortcut (Ctrl+Alt+<UndoKey>) or transitory hosts
+            // (Chromium/Electron/WebView2/Win11 Notepad where EndComposition can
+            // detach/shift composition ranges), rely on exact UTF-16 matching before
+            // the caret, accepting NBSP (0x00A0) normalized from trailing space.
+            if !explicit && !transitory {
+                if let Some(end) = &self.end {
+                    if matches!(
+                        selection.IsEqualEnd(ec, end, TF_ANCHOR_END),
+                        Ok(eq) if !eq.as_bool()
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
+            if let Some(restored) =
+                Self::replace_matching(ec, selection, &self.written, &self.original)?
+            {
+                return Ok(Some(restored));
+            }
+            if self.written.ends_with(' ') && self.original.ends_with(' ') {
+                let trimmed_written = self.written.trim_end_matches(' ');
+                let trimmed_original = self.original.trim_end_matches(' ');
+                if let Some(restored) =
+                    Self::replace_matching(ec, selection, trimmed_written, trimmed_original)?
+                {
+                    return Ok(Some(restored));
+                }
+            }
+            Ok(None)
         }
     }
 }
@@ -135,6 +199,7 @@ impl Conversion {
 struct State {
     undo: RefCell<Option<Conversion>>,
     prev_arabic: RefCell<Option<(ITfContext, String)>>,
+    pause_notice: RefCell<Option<Popup>>,
     bypass: Cell<bool>,
     english: RefCell<Option<(ITfContext, Popup)>>,
     client: Cell<u32>,
@@ -215,9 +280,10 @@ impl ITfTextInputProcessorEx_Impl for Service_Impl {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
+    ToggleApp,
     Boundary(char),
     Literal(char),
-    Undo,
+    Undo(bool),
     English,
     Resume,
     Type(char),
@@ -267,21 +333,34 @@ impl Service_Impl {
         let down = |key: VIRTUAL_KEY| unsafe {
             GetKeyState(key.0 as i32) < 0 || (key != VK_SHIFT && GetAsyncKeyState(key.0 as i32) < 0)
         };
-        if down(VK_CONTROL)
-            && !down(VK_SHIFT)
-            && !down(VK_RMENU)
-            && !down(VK_LWIN)
-            && !down(VK_RWIN)
-        {
-            let alt = down(VK_MENU);
-            if alt && vk == crate::config::number("BypassKey", 66) as usize {
-                return Some(Key::English);
-            }
-            if self.state.undo.borrow().is_some()
-                && ((!alt && vk == VK_Z.0 as usize)
-                    || (alt && vk == crate::config::number("UndoKey", 85) as usize))
+        if crate::config::enabled("PerApp") {
+            if vk == VK_F10.0 as usize
+                && down(VK_CONTROL)
+                && down(VK_MENU)
+                && !down(VK_RMENU)
+                && !down(VK_SHIFT)
+                && !down(VK_LWIN)
+                && !down(VK_RWIN)
             {
-                return Some(Key::Undo);
+                return Some(Key::ToggleApp);
+            }
+            if crate::config::app_paused() {
+                return None;
+            }
+        }
+        let ctrl = down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL);
+        let alt = down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU);
+        if ctrl && !down(VK_SHIFT) && !down(VK_LWIN) && !down(VK_RWIN) {
+            if self.state.undo.borrow().is_some() {
+                if alt && vk == crate::config::number("UndoKey", 85) as usize {
+                    return Some(Key::Undo(true));
+                }
+                if !alt && vk == VK_Z.0 as usize {
+                    return Some(Key::Undo(false));
+                }
+            }
+            if alt && !down(VK_RMENU) && vk == crate::config::number("BypassKey", 66) as usize {
+                return Some(Key::English);
             }
         }
         if self.state.bypass.get() && matches!(vk, 9 | 13 | 27 | 32 | 33..=40) {
@@ -318,6 +397,13 @@ impl Service_Impl {
         }
         if (112..=120).contains(&vk) && crate::config::number("PickMode", 0) != 0 {
             return None;
+        }
+        if active && crate::config::enabled("Horizontal") {
+            match vk {
+                37 => return Some(Key::Navigate(-1)),
+                39 => return Some(Key::Navigate(1)),
+                _ => {}
+            }
         }
         let shift = down(VK_SHIFT);
         let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 };
@@ -356,6 +442,7 @@ impl Service_Impl {
     fn end_word(&self) {
         self.state.undo.take();
         self.state.prev_arabic.take();
+        self.state.pause_notice.take();
         self.state.bypass.set(false);
         self.state.english.take();
         let ctx = self.state.word.borrow().as_ref().map(|w| w.ctx.clone());
@@ -384,11 +471,17 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         if is_repeat && self.state.word.borrow().is_none() && self.eaten.borrow().contains(&w.0) {
             return Ok(true.into());
         }
+        self.state.pause_notice.take();
         let key = self.key(w.0);
-        // Preserve the undo record across modifier presses only. A subsequent
+        // Preserve the undo record across modifier/IME-wrapper presses only. A subsequent
         // edit, navigation or host shortcut belongs to the host's undo history.
-        if key != Some(Key::Undo) && !matches!(w.0, 16..=18 | 160..=165) {
+        if !matches!(key, Some(Key::Undo(_)))
+            && !matches!(w.0, 16..=18 | 20 | 160..=165 | 229 | 231)
+        {
             self.state.undo.take();
+        }
+        if key.is_none() && !matches!(w.0, 16..=18 | 20 | 160..=165 | 229 | 231) {
+            self.state.prev_arabic.take();
         }
         if key == Some(Key::Resume) {
             self.end_word();
@@ -424,6 +517,21 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         let Some(ctx) = context.as_ref().or(focused.as_ref()) else {
             return Ok(false.into());
         };
+        if key == Key::ToggleApp {
+            if !is_repeat {
+                self.end_word();
+                match self.edit(ctx, Key::ToggleApp) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false.into()),
+                    Err(err) => {
+                        crate::config::status("AppPause", err.code());
+                        return Ok(false.into());
+                    }
+                }
+                self.eaten.borrow_mut().insert(w.0);
+            }
+            return Ok(true.into());
+        }
         if key == Key::Resume {
             self.end_word();
             return Ok(false.into());
@@ -540,6 +648,7 @@ impl ITfCompositionSink_Impl for Termination_Impl {
                 .is_some_and(|w| Some(&w.composition) == comp.as_ref());
             if matches {
                 state.word.take();
+                state.prev_arabic.take();
             }
         }
         Ok(())
@@ -714,6 +823,22 @@ fn caret(ctx: &ITfContext, ec: u32, range: ITfRange) -> Result<()> {
         hr
     }
 }
+fn recent_words(history: &str, chosen: &str) -> String {
+    let mut words: Vec<_> = history
+        .split_whitespace()
+        .chain(chosen.split_whitespace())
+        .rev()
+        .take(3)
+        .collect();
+    words.reverse();
+    words.join(" ")
+}
+
+#[test]
+fn sentence_memory_is_bounded() {
+    assert_eq!(recent_words("أهلا كل سنة", "وأنت طيب"), "سنة وأنت طيب");
+}
+
 #[implement(ITfEditSession)]
 struct Edit {
     state: Rc<State>,
@@ -774,6 +899,7 @@ impl ITfEditSession_Impl for Edit_Impl {
             self.state.undo.take();
         }
         if self.key == Key::Leave {
+            self.state.prev_arabic.take();
             if let Some(word) = current {
                 unsafe { word.composition.EndComposition(ec)? }
             }
@@ -793,6 +919,19 @@ impl ITfEditSession_Impl for Edit_Impl {
             return Ok(());
         }
         unsafe {
+            if self.key == Key::ToggleApp {
+                crate::config::toggle_app_pause()?;
+                self.eaten.set(true);
+                let message = if crate::config::app_paused() {
+                    "Araglyph paused"
+                } else {
+                    "Araglyph active"
+                };
+                self.state
+                    .pause_notice
+                    .replace(Some(Popup::notice(ctx, ec, message)));
+                return Ok(());
+            }
             if self.key == Key::English {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = tx.send(vec!["ENG   ·   One word".to_string()]);
@@ -804,7 +943,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 return Ok(());
             }
             if let Key::Literal(c) = self.key {
-                if !c.is_whitespace() && !matches!(c, '؟' | '،' | '؛') {
+                if !c.is_whitespace() {
                     self.state.prev_arabic.take();
                 }
                 let mut utf16 = [0u16; 2];
@@ -817,14 +956,16 @@ impl ITfEditSession_Impl for Edit_Impl {
                 self.eaten.set(true);
                 return caret(ctx, ec, r);
             }
-            if self.key == Key::Undo && current.is_none() {
+            if let Key::Undo(explicit) = self.key
+                && current.is_none()
+            {
                 let conversion = self.state.undo.take();
                 if let Some(last) = conversion
-                    && last.restore(ctx, ec, &sel)?
+                    && let Some(restored) = last.restore(ctx, ec, &sel, explicit)?
                 {
                     self.eaten.set(true);
                     self.state.prev_arabic.take();
-                    caret(ctx, ec, sel)?;
+                    caret(ctx, ec, restored)?;
                 }
                 return Ok(());
             }
@@ -888,9 +1029,10 @@ impl ITfEditSession_Impl for Edit_Impl {
                             // Consume Enter, Tab, Pick, and Boundary completely so host apps
                             // (e.g. Chrome Search, Discord) never receive a duplicate Enter/Tab.
                             self.eaten.set(true);
-                            let end = range.Clone().ok();
+                            let fallback_end = range.Clone().ok();
                             caret(ctx, ec, range)?;
                             if is_arabic
+                                && !top.contains(char::is_whitespace)
                                 && field == Field::Normal
                                 && selected.is_some()
                                 && crate::config::number("Personal", 0) != 0
@@ -900,30 +1042,37 @@ impl ITfEditSession_Impl for Edit_Impl {
                                     worker.learn(&w.text, &top);
                                 }
                             }
-                            if is_arabic {
-                                let keep_context = suffix.is_none_or(|c| c == ' ');
-                                if keep_context {
-                                    self.state
-                                        .prev_arabic
-                                        .replace(Some((ctx.clone(), top.clone())));
+                            let history = self.state.prev_arabic.take();
+                            if is_arabic && suffix.is_none_or(|c| c == ' ') {
+                                let next = if crate::config::enabled("Sentence") {
+                                    let old = history
+                                        .as_ref()
+                                        .filter(|(c, _)| c == ctx)
+                                        .map(|(_, s)| s.as_str())
+                                        .unwrap_or_default();
+                                    recent_words(old, &top)
                                 } else {
-                                    self.state.prev_arabic.take();
-                                }
-                                if let Some(end) = end {
-                                    let mut original = w.text.clone();
-                                    if let Some(c) = suffix {
-                                        original.push(c);
-                                    }
-                                    self.state.undo.replace(Some(Conversion {
-                                        context: ctx.clone(),
-                                        end,
-                                        written,
-                                        original,
-                                    }));
-                                }
-                            } else {
-                                self.state.prev_arabic.take();
+                                    top.clone()
+                                };
+                                self.state.prev_arabic.replace(Some((ctx.clone(), next)));
                             }
+                            w.composition.EndComposition(ec)?;
+                            if top != w.text {
+                                let mut original = w.text.clone();
+                                if let Some(c) = suffix {
+                                    original.push(c);
+                                }
+                                let end = selection(ctx, ec).ok().or(fallback_end);
+                                let window = crate::popup::editor_window(ctx);
+                                self.state.undo.replace(Some(Conversion {
+                                    context: ctx.clone(),
+                                    window,
+                                    end,
+                                    written,
+                                    original,
+                                }));
+                            }
+                            return Ok(());
                         }
 
                         return w.composition.EndComposition(ec);
@@ -977,6 +1126,17 @@ fn franco_and_boundaries() {
     assert_eq!(decode(0x20, false, false, true), Some(Key::Boundary(' ')));
     assert_eq!(decode(0x20, false, false, false), None);
     assert_eq!(decode(0x12, false, false, true), None);
+}
+
+#[test]
+fn undo_utf16_matches_nbsp_and_exact_text() {
+    let ascii: Vec<u16> = "إزيك ".encode_utf16().collect();
+    let nbsp: Vec<u16> = "إزيك\u{00A0}".encode_utf16().collect();
+    let other: Vec<u16> = "ازيك ".encode_utf16().collect();
+    assert!(utf16_matches_written("إزيك ", &ascii));
+    assert!(utf16_matches_written("إزيك ", &nbsp));
+    assert!(!utf16_matches_written("إزيك ", &other));
+    assert!(!utf16_matches_written("إزيك ", &ascii[..ascii.len() - 1]));
 }
 
 #[test]
@@ -1039,7 +1199,7 @@ fn private_document() {
         let mut text = [0; 128];
         let length = GetWindowTextW(hwnd, &mut text);
         assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "إزيك ");
-        assert!(service.edit(&ctx, Key::Undo).unwrap());
+        assert!(service.edit(&ctx, Key::Undo(true)).unwrap());
         let length = GetWindowTextW(hwnd, &mut text);
         assert_eq!(
             String::from_utf16_lossy(&text[..length as usize]),
@@ -1189,7 +1349,7 @@ fn private_document() {
                     DispatchMessageW(&msg);
                 }
             }
-            let menu = FindWindowW(w!("7arf.Menu.DBCC6B67"), w!("7arf")).unwrap();
+            let menu = FindWindowW(w!("Araglyph.Menu.DBCC6B67"), w!("Araglyph")).unwrap();
             assert!(IsWindowVisible(menu).as_bool());
             assert_eq!(GetFocus(), hwnd);
             if mouse {
@@ -1385,7 +1545,7 @@ pub fn verify_tip_headless(tip: &ITfTextInputProcessorEx) -> Result<()> {
         let thread_id = step("ThreadMgr.Activate", mgr.Activate())?;
         let result = (|| -> Result<()> {
             let client: ITfClientId = step("QueryInterface(ITfClientId)", mgr.cast())?;
-            let id = step("GetClientId(7arf)", client.GetClientId(&SERVICE))?;
+            let id = step("GetClientId(Araglyph)", client.GetClientId(&SERVICE))?;
             let doc = step("CreateDocumentMgr", mgr.CreateDocumentMgr())?;
             let mut context = None;
             let mut cookie = 0;
@@ -1768,7 +1928,7 @@ fn verify_richedit(tip: &ITfTextInputProcessorEx) -> Result<()> {
 }
 
 #[test]
-#[ignore = "Requires an installed 7arf COM service"]
+#[ignore = "Requires an installed Araglyph COM service"]
 fn installed_richedit() {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
@@ -1787,8 +1947,268 @@ fn headless_hidden_richedit_probe() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         let tip: ITfTextInputProcessorEx = Service::new_tracked().into();
         verify_richedit(&tip).unwrap();
-        assert!(FindWindowW(w!("7arf.Menu.DBCC6B67"), w!("7arf")).is_err());
+        assert!(FindWindowW(w!("Araglyph.Menu.DBCC6B67"), w!("Araglyph")).is_err());
         drop(tip);
         CoUninitialize();
     }
+}
+
+#[test]
+fn isolated_optional_features_richedit() {
+    use std::time::{Duration, Instant};
+    use windows::Win32::{System::LibraryLoader::*, UI::WindowsAndMessaging::*};
+
+    let _cfg_guard = crate::config::isolate_for_test();
+    let prev_local = std::env::var_os("LOCALAPPDATA");
+    let temp_root = std::env::temp_dir().join(format!(
+        "araglyph-opt-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_root).unwrap();
+    unsafe {
+        std::env::set_var("LOCALAPPDATA", &temp_root);
+    }
+
+    let outcome = (|| -> Result<()> {
+        for &(name, _, _) in crate::config::FEATURES {
+            crate::config::set(name, 1)?;
+        }
+        crate::vocabulary::write(&crate::vocabulary::parse_words(
+            "D\t7abibi\tحبيبي\nS\tbrb\tراجع حالاً\n",
+        )?)?;
+        assert!(crate::vocabulary::has_local_backup());
+
+        // 1. Modify a preference, then verify automatic local backup restores it safely.
+        crate::config::set("CandidateSize", 24)?;
+        assert_eq!(crate::config::number("CandidateSize", 16), 24);
+        crate::vocabulary::restore_previous()?;
+        assert_eq!(crate::config::number("CandidateSize", 16), 16);
+
+        // 2. Modify vocabulary, then verify automatic local backup restores the removed custom word.
+        crate::vocabulary::write(&crate::vocabulary::parse_words(
+            "S\tbrb\tراجع حالاً\n",
+        )?)?;
+        assert!(
+            !crate::vocabulary::read()?
+                .contains_key(&('D', "7abibi".to_owned()))
+        );
+        crate::vocabulary::restore_previous()?;
+        assert_eq!(crate::config::number("CandidateSize", 16), 16);
+        assert!(
+            crate::vocabulary::read()?
+                .contains_key(&('D', "7abibi".to_owned()))
+        );
+
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let mgr: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            let _thread_tid = mgr.Activate()?;
+            let service_tid = mgr.cast::<ITfClientId>()?.GetClientId(&SERVICE)?;
+            let tip: ITfTextInputProcessorEx = Service::new_tracked().into();
+            let host = ComObject::new(HeadlessHost {
+                advised_tid: Cell::new(0),
+                advised_foreground: Cell::new(false),
+                sink: RefCell::new(None),
+            });
+            let host_mgr: ITfThreadMgr = host.to_interface();
+            tip.ActivateEx(&host_mgr, service_tid, 0)?;
+            let sink = host.sink.borrow().clone().ok_or(E_FAIL)?;
+
+            LoadLibraryExW(w!("msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("RICHEDIT50W"),
+                w!(""),
+                WS_POPUP | WINDOW_STYLE(ES_MULTILINE as u32),
+                -32000,
+                -32000,
+                400,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )?;
+
+            let pump = |ms: u64| {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(ms) {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+
+            let mut initial = [0u8; 256];
+            GetKeyboardState(&mut initial)?;
+            let run = (|| -> Result<()> {
+                SetKeyboardState(&[0; 256])?;
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_USER + 204,
+                    Some(WPARAM(0x10000)),
+                    Some(LPARAM(0x10000)),
+                );
+                let _ = SendMessageW(hwnd, WM_SETFOCUS, None, None);
+                pump(20);
+                let doc = mgr.GetFocus()?;
+                let ctx = doc.GetTop()?;
+                pump(60);
+
+                let press = |code: usize, ctrl_alt: bool, shift: bool| -> Result<()> {
+                    let mut keys = [0u8; 256];
+                    if ctrl_alt {
+                        keys[VK_CONTROL.0 as usize] = 0x80;
+                        keys[VK_MENU.0 as usize] = 0x80;
+                    }
+                    if shift {
+                        keys[VK_SHIFT.0 as usize] = 0x80;
+                    }
+                    SetKeyboardState(&keys)?;
+                    let w = WPARAM(code);
+                    assert!(
+                        sink.OnTestKeyDown(&ctx, w, LPARAM(1))?.as_bool(),
+                        "OnTestKeyDown failed for vk={code}"
+                    );
+                    assert!(
+                        sink.OnKeyDown(&ctx, w, LPARAM(1))?.as_bool(),
+                        "OnKeyDown failed for vk={code}"
+                    );
+                    assert!(
+                        sink.OnKeyUp(&ctx, w, LPARAM(1))?.as_bool(),
+                        "OnKeyUp failed for vk={code}"
+                    );
+                    pump(12);
+                    Ok(())
+                };
+
+                let mut text = [0u16; 128];
+                let cases: &[(&[usize], &str)] = &[
+                    // Smart English detection preserves English while keeping Franco "we" -> "و"
+                    (&[b'M' as usize, b'E' as usize, b'E' as usize, b'T' as usize, b'I' as usize, b'N' as usize, b'G' as usize, 32], "meeting "),
+                    (&[b'W' as usize, b'E' as usize, 32], "و "),
+                    // Automatic typo correction without corrupting valid morphological word
+                    (&[b'E' as usize, b'Z' as usize, b'Y' as usize, b'A' as usize, b'A' as usize, b'K' as usize, 32], "إزيك "),
+                    (&[b'W' as usize, b'E' as usize, b'L' as usize, b'K' as usize, b'E' as usize, b'T' as usize, b'A' as usize, b'B' as usize, 32], "والكتاب "),
+                    // Personal shortcut expansion
+                    (&[b'B' as usize, b'R' as usize, b'B' as usize, 32], "راجع حالاً "),
+                    // Sentence-aware multi-word ranking (even in Field::NoLearning RichEdit!)
+                    (
+                        &[
+                            b'K' as usize, b'O' as usize, b'L' as usize, 32,
+                            b'S' as usize, b'A' as usize, b'N' as usize, b'A' as usize, 32,
+                            b'W' as usize, b'E' as usize, b'N' as usize, b'T' as usize, b'A' as usize, 32,
+                            b'T' as usize, b'A' as usize, b'Y' as usize, b'E' as usize, b'B' as usize, 32,
+                        ],
+                        "كل سنة وأنت طيب ",
+                    ),
+                    // Emoji suggestion via Horizontal Right-arrow (VK 39) + Enter (VK 13)
+                    (&[b'M' as usize, b'A' as usize, b'B' as usize, b'R' as usize, b'O' as usize, b'O' as usize, b'K' as usize, 39, 13], "🎉"),
+                ];
+                for &(seq, expected) in cases {
+                    SetWindowTextW(hwnd, w!(""))?;
+                    for &vk in seq {
+                        press(vk, false, false)?;
+                    }
+                    let n = GetWindowTextW(hwnd, &mut text);
+                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected);
+                }
+
+                // Verify Ctrl+Alt+Z (UndoKey = 90) works with BOTH Left Alt and Right Alt,
+                // as well as plain Ctrl+Z and NBSP normalization.
+                crate::config::set("UndoKey", 90)?;
+                for &(use_right_alt, suffix_vk, expected_arabic, expected_franco) in &[
+                    (false, 32usize, "إزيك ", "ezayak "),
+                    (true, 32usize, "إزيك ", "ezayak "),
+                    (false, 13usize, "إزيك", "ezayak"),
+                    (true, 13usize, "إزيك", "ezayak"),
+                ] {
+                    SetWindowTextW(hwnd, w!(""))?;
+                    for &vk in &[
+                        b'E' as usize,
+                        b'Z' as usize,
+                        b'A' as usize,
+                        b'Y' as usize,
+                        b'A' as usize,
+                        b'K' as usize,
+                        suffix_vk,
+                    ] {
+                        press(vk, false, false)?;
+                    }
+                    let n = GetWindowTextW(hwnd, &mut text);
+                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected_arabic);
+
+                    // Simulate pressing Ctrl, then Alt (Left or Right), then Z
+                    let mut keys = [0u8; 256];
+                    keys[VK_CONTROL.0 as usize] = 0x80;
+                    keys[VK_LCONTROL.0 as usize] = 0x80;
+                    SetKeyboardState(&keys)?;
+                    let _ = sink.OnTestKeyDown(&ctx, WPARAM(VK_CONTROL.0 as usize), LPARAM(1))?;
+                    keys[VK_MENU.0 as usize] = 0x80;
+                    if use_right_alt {
+                        keys[VK_RMENU.0 as usize] = 0x80;
+                    } else {
+                        keys[VK_LMENU.0 as usize] = 0x80;
+                    }
+                    SetKeyboardState(&keys)?;
+                    let _ = sink.OnTestKeyDown(&ctx, WPARAM(VK_MENU.0 as usize), LPARAM(1))?;
+                    assert!(
+                        sink.OnTestKeyDown(&ctx, WPARAM(VK_Z.0 as usize), LPARAM(1))?
+                            .as_bool(),
+                        "Ctrl+Alt+Z OnTestKeyDown failed (right_alt={use_right_alt})"
+                    );
+                    assert!(
+                        sink.OnKeyDown(&ctx, WPARAM(VK_Z.0 as usize), LPARAM(1))?
+                            .as_bool(),
+                        "Ctrl+Alt+Z OnKeyDown failed (right_alt={use_right_alt})"
+                    );
+                    assert!(
+                        sink.OnKeyUp(&ctx, WPARAM(VK_Z.0 as usize), LPARAM(1))?
+                            .as_bool(),
+                        "Ctrl+Alt+Z OnKeyUp failed (right_alt={use_right_alt})"
+                    );
+                    SetKeyboardState(&[0; 256])?;
+                    pump(12);
+                    let n = GetWindowTextW(hwnd, &mut text);
+                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected_franco);
+                }
+
+                // Per-app pause/resume via Ctrl+Alt+F10 (VK 121)
+                press(121, true, false)?;
+                SetKeyboardState(&[0; 256])?;
+                assert!(crate::config::app_paused());
+                assert!(!sink.OnTestKeyDown(&ctx, WPARAM(65), LPARAM(1))?.as_bool());
+                press(121, true, false)?;
+                SetKeyboardState(&[0; 256])?;
+                assert!(!crate::config::app_paused());
+                assert!(sink.OnTestKeyDown(&ctx, WPARAM(65), LPARAM(1))?.as_bool());
+                Ok(())
+            })();
+
+            let _ = SetKeyboardState(&initial);
+            let _ = tip.Deactivate();
+            let _ = DestroyWindow(hwnd);
+            let _ = mgr.Deactivate();
+            drop((sink, host, tip, mgr));
+            CoUninitialize();
+            run
+        }
+    })();
+
+    unsafe {
+        if let Some(prev) = prev_local {
+            std::env::set_var("LOCALAPPDATA", prev);
+        } else {
+            std::env::remove_var("LOCALAPPDATA");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_root);
+    outcome.unwrap();
 }

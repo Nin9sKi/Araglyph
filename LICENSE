@@ -1,18 +1,19 @@
-7arf Non-Commercial License v1.0 (7arf-NC 1.0)
+Araglyph Non-Commercial License v1.0 (Araglyph-NC 1.0)
 
 Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved.
-GitHub: https://github.com/Nin9sKi
+GitHub: https://github.com/Nin9sKi/Araglyph
 
 IMPORTANT NOTICE:
-7arf is free, source-available, non-commercial software. This license is NOT
-the MIT License and is NOT an OSI-approved open-source license. Commercial use
-and commercial exploitation are strictly prohibited without prior written
-authorization from the Copyright Holder.
+Araglyph (formerly released as 7arf) is free, source-available, non-commercial
+software. This license is NOT the MIT License and is NOT an OSI-approved
+open-source license. Commercial use and commercial exploitation are strictly
+prohibited without prior written authorization from the Copyright Holder.
 
 1. Definitions
-   - "Software" means the first-party 7arf source code, native transliteration
-     engine, linguistic dictionaries and data files, installers, documentation,
-     and compiled binary distributions created by the Copyright Holder.
+   - "Software" means the first-party Araglyph source code, native
+     transliteration engine, linguistic dictionaries and data files,
+     installers, documentation, and compiled binary distributions created by
+     the Copyright Holder.
    - "Copyright Holder" means I.Y. (Nin9sKi) (https://github.com/Nin9sKi).
    - "Non-Commercial" means strictly personal, educational, academic, hobbyist,
      or individual use that is not primarily intended for or directed toward
@@ -29,7 +30,7 @@ authorization from the Copyright Holder.
    b) Access, inspect, and study the source code of the Software.
    c) Modify the Software and create Non-Commercial derivative works.
    d) Submit community bug reports, pull requests, and contributions to the
-      official 7arf project.
+      official Araglyph project.
    e) Redistribute unmodified or modified copies of the Software free of charge
       solely for Non-Commercial purposes, in strict compliance with Section 4.
 
@@ -42,7 +43,7 @@ authorization from the Copyright Holder.
    c) Monetize the Software or any derivative work through advertising,
       subscriptions, sponsorships, donations gated behind features, paywalls,
       bundled offers, or paid features.
-   d) Incorporate 7arf, its transliteration engine, its dictionaries, or any
+   d) Incorporate Araglyph, its transliteration engine, its dictionaries, or any
       substantial part of the Software into commercial products, commercial
       applications, SaaS offerings, or paid services.
    e) Sell, market, or commercially distribute modified, forked, or rebranded
@@ -58,9 +59,9 @@ authorization from the Copyright Holder.
    work, you MUST:
    a) Retain the original copyright notice ("Copyright (c) 2026 I.Y. (Nin9sKi).
       All rights reserved.") and clear attribution to I.Y. (Nin9sKi) and
-      https://github.com/Nin9sKi.
-   b) Include a complete, unmodified copy of this 7arf Non-Commercial License
-      v1.0 (7arf-NC 1.0) with every copy or distribution.
+      https://github.com/Nin9sKi/Araglyph.
+   b) Include a complete, unmodified copy of this Araglyph Non-Commercial
+      License v1.0 (Araglyph-NC 1.0) with every copy or distribution.
    c) Keep all redistributed copies and derivative works subject to these same
       non-commercial restrictions without imposing conflicting terms that
       weaken Section 3.
@@ -70,31 +71,31 @@ authorization from the Copyright Holder.
       THIRD_PARTY_LICENSES.md.
 
 5. Name, Logo, and Branding Protection
-   This License does NOT grant any right to use the official "7arf" name,
-   stylized cyan "7" logo, wordmark, or brand identity in a way that suggests
+   This License does NOT grant any right to use the official "Araglyph" name,
+   Araglyph icon, wordmark, or brand identity in a way that suggests
    endorsement, affiliation, or official status. Modified, forked, or unofficial
-   versions must not misrepresent themselves as official 7arf releases and must
-   use a clearly distinct name or prominent unofficial fork designation.
+   versions must not misrepresent themselves as official Araglyph releases and
+   must use a clearly distinct name or prominent unofficial fork designation.
 
 6. Community Contributions
    Unless explicitly agreed otherwise in writing, any contribution intentionally
-   submitted by you for inclusion in the official 7arf repository is provided
-   under terms permitting the Copyright Holder to include, maintain, and
-   distribute that contribution under this License and any future version of
-   7arf.
+   submitted by you for inclusion in the official Araglyph repository is
+   provided under terms permitting the Copyright Holder to include, maintain,
+   and distribute that contribution under this License and any future version of
+   Araglyph.
 
 7. Third-Party Components
-   7arf includes or links against independent third-party open-source libraries
-   and icon assets (including GPUI, GPUI Component, Lucide Icons, windows-rs,
-   and Rust ecosystem crates as recorded in Cargo.lock and summarized in
-   THIRD_PARTY_LICENSES.md). Those third-party components remain governed by
-   their own respective licenses; nothing in this License restricts rights
-   granted to you by those third-party licenses.
+   Araglyph includes or links against independent third-party open-source
+   libraries and icon assets (including GPUI, GPUI Component, Lucide Icons,
+   windows-rs, and Rust ecosystem crates as recorded in Cargo.lock and
+   summarized in THIRD_PARTY_LICENSES.md). Those third-party components remain
+   governed by their own respective licenses; nothing in this License restricts
+   rights granted to you by those third-party licenses.
 
 8. Prior Releases
-   This License governs the versions of 7arf distributed under it and does not
-   retroactively revoke rights validly granted under an earlier license for
-   previously distributed copies.
+   This License governs the versions of Araglyph distributed under it and does
+   not retroactively revoke rights validly granted under an earlier license for
+   previously distributed copies (including earlier releases named 7arf).
 
 9. Termination
    Your rights under this License terminate automatically and immediately if

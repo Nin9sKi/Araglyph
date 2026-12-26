@@ -1,15 +1,20 @@
-# Privacy and distribution
+# Privacy and Security
 
-7arf runs its transliteration engine locally. Typing requires no network service. Vocabulary and optional learned choices stay on the device. Keep exported backups private.
+Araglyph runs its transliteration engine, candidate ranking, personal shortcuts, typo correction, and optional learning 100% locally. Typing never requires an internet connection and the 32-bit and 64-bit TSF input DLLs (`araglyph32-030.dll`, `araglyph64-030.dll`) make zero network calls and contain zero network DLL imports.
 
-The input service declines secure mode and checks for read-only controls, password masks and private input scopes. Host applications differ in how they report protected input. See [compatibility](compatibility.md) for test coverage.
+## Input Protection
+The input service refuses secure-mode contexts (`TF_TMF_SECUREMODE`) and checks for read-only controls, disabled TSF compartments, password styles/masks (`ES_PASSWORD`, `EM_GETPASSWORDCHAR`), and private/password input scopes (`IS_PASSWORD`, `IS_PRIVATE`, `IS_NUMERIC_PASSWORD`, `IS_NUMERIC_PIN`, `IS_ALPHANUMERIC_PIN`). In hosted editors that omit `GUID_PROP_INPUTSCOPE`, Araglyph requires an active focused editor with enabled TSF compartments and keeps disk learning strictly disabled (`Field::NoLearning`).
 
-## Installer verification
+## Local User Data
+- **Settings & per-app pauses:** Stored under `HKCU\Software\Araglyph`. Per-app pauses record only the lowercase executable filename (e.g., `Paused.notepad.exe`) and can be cleared anytime from Settings.
+- **Vocabulary & local backups:** Stored under `%LOCALAPPDATA%\Araglyph\` (`vocabulary.tsv`, `vocabulary.previous.tsv`, and `auto-backup.araglyph`). Keep exported `.araglyph` / `.tsv` backups private. Disabling automatic local backup stops future snapshots without deleting the last recovery copy; choosing to remove personal data during uninstall deletes all Araglyph user data and backups.
+- **Sentence context:** Holds at most three recent Arabic words in volatile RAM for the active focused field only. Cleared immediately on punctuation, cursor navigation, focus loss, or protected fields — never logged or written to disk.
 
-Use an installer from the [7arf releases page](https://github.com/Nin9sKi/7arf/releases). If checksums accompany a release, compare the SHA-256 value for the exact file before opening it. Unsigned builds may trigger a SmartScreen warning.
+## Manual Update Checker
+Clicking **Diagnostics → Check for updates** inside `Araglyph.exe` sends a single on-demand HTTPS `GET` request to `https://api.github.com/repos/Nin9sKi/Araglyph/releases/latest` using Windows' built-in `winhttp.dll` to compare version tags. It never runs automatically at startup or in the background, sends no user identifiers or telemetry, and never downloads or executes files automatically.
 
-Setup checks the staged binaries and linguistic data against the extracted package. It verifies both COM registry views, the installed engine and the Windows input profile. Setup diagnostics record operations and error codes. They may include local file paths. Remove personal information before sharing any log excerpt.
+## Installer Verification
+Verify published SHA-256 checksums (`SHA256SUMS`) before running `Araglyph-Setup.exe`. Unsigned builds may display a Windows SmartScreen warning until signed with an Authenticode certificate. Setup validates staged file SHA-256 hashes against the extracted package, verifies both COM views, the registered profile display name (`Araglyph`), and the installed engine, and rolls back cleanly on failure.
 
 ## Licensing
-
-The [7arf Non-Commercial License](../LICENSE) governs 7arf. Third-party components retain their own terms as listed in the [notices](../THIRD_PARTY_LICENSES.md).
+Araglyph is governed by the [Araglyph Non-Commercial License v1.0](../LICENSE). Independent third-party open-source components retain their own licenses as documented in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md).

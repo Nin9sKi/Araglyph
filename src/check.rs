@@ -1,4 +1,4 @@
-use sevenarf::Engine;
+use araglyph::Engine;
 use std::{process::ExitCode, time::Instant};
 
 fn check() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,7 +23,7 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
     let init = start.elapsed();
     let stats = engine.stats();
     println!(
-        "7arf standalone Rust engine ready in {:.2?} ({} entries, {} variants, {} context pairs, disk={})",
+        "Araglyph standalone Rust engine ready in {:.2?} ({} entries, {} variants, {} context pairs, disk={})",
         init,
         stats.lexicon_entries,
         stats.variant_keys,
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
     match check() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("7arf check failed: {e}");
+            eprintln!("Araglyph check failed: {e}");
             ExitCode::FAILURE
         }
     }

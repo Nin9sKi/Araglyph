@@ -8,6 +8,8 @@
 //! 4. Weighted position-aware phonetic beam-search transducer for out-of-vocabulary words.
 //! 5. Context-aware Arabic bigram reranking (`data/bigrams.tsv`).
 
+mod assist;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,

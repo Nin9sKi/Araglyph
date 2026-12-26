@@ -1,4 +1,4 @@
-//! Reusable minimalist UI building blocks for 7arf's GPUI interface.
+//! Reusable minimalist UI building blocks for Araglyph's GPUI interface.
 //! Keeps visual spacing, typography, states, and previews consistent across
 //! every page without bloated cards or visual clutter.
 
@@ -6,12 +6,13 @@ use crate::ui::{
     assets::AppIcon,
     theme::{hsla, hsla_alpha},
 };
+use araglyph::design::{Palette, Rgb, metrics};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::{Icon, h_flex, v_flex};
-use sevenarf::design::{Palette, metrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -243,36 +244,40 @@ pub fn segmented_shell(p: Palette) -> Div {
         .gap(px(2.))
 }
 
-/// 7arf geometric cyan brand mark rendered crisp from `assets/7arf.svg`.
-#[allow(dead_code)]
-pub fn brand_mark(size_px: f32) -> impl IntoElement {
-    svg()
-        .path("brand/7arf.svg")
-        .size(px(size_px))
-        .text_color(hsla(sevenarf::design::DARK.brand_cyan))
-}
-
-/// Unified **7arf** wordmark where the stylized cyan `7` glyph serves directly
-/// as the first character followed immediately by `arf` (no duplicated `7`).
-pub fn brand_wordmark(size_px: f32, p: Palette) -> Div {
-    let cyan = if p.is_dark { p.brand_cyan } else { p.accent };
+/// Authoritative minimalist **Araglyph** wordmark matching `assets/branding/araglyph-{dark,light}.svg`:
+/// - Oversized uppercase **A** in flat cyan (`#00D8F0`) across both dark and light modes.
+/// - Significantly smaller lowercase **raglyph** (~41% ratio, matching 42/104 in the official SVGs).
+/// - Pure white (`#FFFFFF`) in dark mode and dark charcoal (`#202020`) in light mode.
+/// - Crisp baseline alignment, balanced spacing, and zero gradients, shadows, or decorative effects.
+pub fn brand_wordmark(cap_px: f32, p: Palette) -> Div {
+    let cyan = Rgb(0x00D8F0);
+    let tail_color = if p.is_dark { Rgb(0xFFFFFF) } else { Rgb(0x202020) };
+    let small_px = (cap_px * 0.42).max(11.0);
+    // Align Segoe UI baselines cleanly (descender space on the smaller lowercase letters sits
+    // slightly below the uppercase 'A' cap baseline when using flex-end).
+    let tail_offset_y = (small_px * 0.14).round();
     h_flex()
-        .items_center()
+        .items_end()
         .gap(px(0.))
         .child(
-            svg()
-                .path("brand/7arf.svg")
-                .size(px(size_px))
-                .text_color(hsla(cyan)),
+            div()
+                .font_family(metrics::FONT_UI)
+                .text_size(px(cap_px))
+                .line_height(px(cap_px * 0.92))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(cyan))
+                .child("A"),
         )
         .child(
             div()
-                .ml(px(-(size_px * 0.12)))
-                .text_size(px(size_px * 1.04))
-                .line_height(px(size_px))
-                .font_weight(FontWeight::BOLD)
-                .text_color(hsla(p.text))
-                .child("arf"),
+                .ml(px(-(cap_px * 0.03)))
+                .mb(px(-tail_offset_y))
+                .font_family(metrics::FONT_UI)
+                .text_size(px(small_px))
+                .line_height(px(small_px * 1.15))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(tail_color))
+                .child("raglyph"),
         )
 }
 
@@ -292,7 +297,8 @@ pub fn candidate_popup_preview(
         ("إزايك", false),
         ("أزيك", false),
     ];
-    let show_n = (count as usize).clamp(3, 5);
+    let horizontal = araglyph::config::enabled("Horizontal");
+    let show_n = if horizontal { 3 } else { (count as usize).clamp(3, 5) };
     let samples = &all_samples[..show_n];
     let key_label = |i: usize| {
         if pick_mode == 1 {
@@ -303,7 +309,7 @@ pub fn candidate_popup_preview(
     };
 
     let mut list = v_flex()
-        .w(px(236.))
+        .w(px(if horizontal { 364. } else { 236. }))
         .p(px(5.))
         .rounded(px(10.))
         .bg(hsla(p.popup_bg))
@@ -315,6 +321,7 @@ pub fn candidate_popup_preview(
         list = list.opacity(0.45);
     }
 
+    let mut rows = if horizontal { h_flex() } else { v_flex() }.w_full().gap(px(2.));
     for (i, &(arabic, selected)) in samples.iter().enumerate() {
         let row_bg = if selected {
             hsla(p.popup_selected)
@@ -331,9 +338,10 @@ pub fn candidate_popup_preview(
         } else {
             hsla(p.text_muted)
         };
-        list = list.child(
+        rows = rows.child(
             h_flex()
-                .w_full()
+                .when(horizontal, |row| row.flex_1())
+                .when(!horizontal, |row| row.w_full())
                 .px(px(8.))
                 .py(px(5.))
                 .rounded(px(7.))
@@ -382,6 +390,7 @@ pub fn candidate_popup_preview(
         );
     }
 
+    list = list.child(rows);
     // Pinned raw English/Latin word row at bottom of candidate menu
     list = list
         .child(div().w_full().h(px(1.)).my(px(2.)).bg(hsla(p.divider)))
@@ -487,7 +496,11 @@ pub fn candidate_popup_preview(
                     div()
                         .text_size(px(11.5))
                         .text_color(hsla(p.text_muted))
-                        .child("Enter or Space commits cleanly · ↑↓ navigate · Esc keeps Franco"),
+                        .child(if horizontal {
+                            "Enter or Space commits · ←→ or ↑↓ navigate · Esc keeps Franco"
+                        } else {
+                            "Enter or Space commits cleanly · ↑↓ navigate · Esc keeps Franco"
+                        }),
                 ),
         )
         .child(list)
@@ -566,7 +579,7 @@ pub fn indicator_badge_preview(
                         .pt(px(4.))
                         .text_size(px(12.))
                         .text_color(hsla(p.text_muted))
-                        .child("Drag anywhere on screen. Click once to switch English and 7arf without losing focus."),
+                        .child("Drag anywhere on screen. Click once to switch English and Araglyph without losing focus."),
                 ),
         )
         .child(

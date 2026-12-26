@@ -1,11 +1,11 @@
 //! Embedded Lucide SVG icon source and brand mark for GPUI and GPUI Component.
-//! Serves only the icons actually used by 7arf and gpui-component controls.
+//! Serves only the icons actually used by Araglyph and gpui-component controls.
 
 use gpui::{AssetSource, Result, SharedString};
 use gpui_component::IconNamed;
 use std::borrow::Cow;
 
-/// Strongly-typed Lucide icons used across 7arf's GPUI interface.
+/// Strongly-typed Lucide icons used across Araglyph's GPUI interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppIcon {
     Activity,
@@ -97,10 +97,12 @@ impl IconNamed for AppIcon {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SevenArfAssets;
+pub struct AraglyphAssets;
 
 const ALL_PATHS: &[&str] = &[
-    "brand/7arf.svg",
+    "branding/araglyph-icon.svg",
+    "branding/araglyph-dark.svg",
+    "branding/araglyph-light.svg",
     "icons/activity.svg",
     "icons/arrow-down.svg",
     "icons/arrow-left.svg",
@@ -199,10 +201,12 @@ const ALL_PATHS: &[&str] = &[
     "icons/zap.svg",
 ];
 
-impl AssetSource for SevenArfAssets {
+impl AssetSource for AraglyphAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
-            "brand/7arf.svg" => Some(include_bytes!("../../assets/7arf.svg")),
+            "branding/araglyph-icon.svg" => Some(include_bytes!("../../assets/branding/araglyph-icon.svg")),
+            "branding/araglyph-dark.svg" => Some(include_bytes!("../../assets/branding/araglyph-dark.svg")),
+            "branding/araglyph-light.svg" => Some(include_bytes!("../../assets/branding/araglyph-light.svg")),
             "icons/activity.svg" => Some(include_bytes!("../../assets/icons/activity.svg")),
             "icons/arrow-down.svg" => Some(include_bytes!("../../assets/icons/arrow-down.svg")),
             "icons/arrow-left.svg" => Some(include_bytes!("../../assets/icons/arrow-left.svg")),

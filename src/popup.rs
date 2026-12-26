@@ -1,7 +1,7 @@
 //! Focus-preserving, DPI-aware Arabic candidate popup for the in-process TSF DLL.
 //! Uses flicker-free offscreen double-buffering, GDI+ anti-aliased vector shapes,
 //! Windows 11 DWM rounded corners & shadow, an always-visible pinned English/Latin
-//! row at the bottom (in case 7arf was left on), and shared `crate::design` tokens.
+//! row at the bottom (in case Araglyph was left on), and shared `crate::design` tokens.
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -68,6 +68,7 @@ struct Menu {
     choose: Box<dyn Fn(usize)>,
     dark: bool,
     pick_mode: u32,
+    horizontal: bool,
     page_size: usize,
     font: i32,
     dpi: i32,
@@ -91,7 +92,17 @@ impl Popup {
         let size = crate::config::number("CandidateSize", 16).clamp(14, 36) as i32;
         let pick_mode = crate::config::number("PickMode", 0);
         let page_size = crate::config::candidate_count() as usize;
-        let width_logical = (if pick_mode == 1 { 208 } else { 192 }) + (size - 16).max(0) * 4;
+        let horizontal = !raw_text.is_empty() && crate::config::enabled("Horizontal");
+        let page_size = if horizontal {
+            page_size.min(3)
+        } else {
+            page_size
+        };
+        let width_logical = if horizontal {
+            (114 + (size - 16).max(0) * 4) * page_size as i32
+        } else {
+            (if pick_mode == 1 { 208 } else { 192 }) + (size - 16).max(0) * 4
+        };
         let menu = Rc::new(Menu {
             hwnd: Cell::default(),
             origin: pos.unwrap_or_default(),
@@ -110,6 +121,7 @@ impl Popup {
             choose: Box::new(choose),
             dark: crate::config::dark(),
             pick_mode,
+            horizontal,
             page_size,
             font: size * dpi / 96,
             dpi,
@@ -126,6 +138,19 @@ impl Popup {
             }
         }
         Self(menu)
+    }
+
+    pub fn notice(ctx: &ITfContext, ec: u32, text: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(vec![text.to_owned()]);
+        let popup = Self::new(ctx, ec, "", rx, |_| {});
+        let hwnd = popup.0.hwnd.get();
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(Some(hwnd), 2, 1250, None);
+            }
+        }
+        popup
     }
 
     pub fn select(&self, delta: i32) {
@@ -146,9 +171,12 @@ impl Popup {
         let opts = menu.options();
         let idx = explicit.unwrap_or(menu.index.get());
         if let Some(arabic) = opts.get(idx).filter(|s| !s.is_empty()) {
-            return Some((arabic.clone(), true));
+            let script = arabic
+                .chars()
+                .any(|ch| matches!(ch, '\u{0600}'..='\u{06ff}'));
+            return Some((arabic.clone(), script));
         }
-        if idx == opts.len() && !menu.raw_text.is_empty() {
+        if idx == opts.len() && menu.has_latin_footer() {
             return Some((menu.raw_text.clone(), false));
         }
         None
@@ -387,7 +415,7 @@ fn create(menu: &Rc<Menu>) -> Result<()> {
             PCWSTR(proc as *const () as *const u16),
             &mut module,
         )?;
-        let name = w!("7arf.Menu.DBCC6B67");
+        let name = w!("Araglyph.Menu.DBCC6B67");
         let wc = WNDCLASSW {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(proc),
@@ -402,7 +430,7 @@ fn create(menu: &Rc<Menu>) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             name,
-            w!("7arf"),
+            w!("Araglyph"),
             WS_POPUP,
             0,
             0,
@@ -456,6 +484,10 @@ impl Menu {
 
     fn has_latin_footer(&self) -> bool {
         !self.raw_text.is_empty()
+            && !self
+                .items
+                .get()
+                .is_some_and(|items| items.contains(&self.raw_text))
     }
 
     fn total_choices(&self) -> usize {
@@ -495,7 +527,7 @@ impl Menu {
         if arabic_rows == 0 && !has_footer {
             return 0;
         }
-        let mut h = self.pad * 2 + arabic_rows * self.row;
+        let mut h = self.pad * 2 + self.rows(arabic_rows) * self.row;
         if has_footer {
             if arabic_rows > 0 {
                 h += self.div_h;
@@ -562,8 +594,44 @@ impl Menu {
         }
     }
 
-    fn hit_row(&self, y: i32) -> Option<usize> {
+    fn rows(&self, count: i32) -> i32 {
+        if self.horizontal { count.min(1) } else { count }
+    }
+
+    fn candidate_rect(&self, item: usize, count: usize) -> RECT {
+        let columns = if self.horizontal {
+            count.max(1) as i32
+        } else {
+            1
+        };
+        let col = item as i32 % columns;
+        let top = self.pad + item as i32 / columns * self.row;
+        let x = |n| self.pad + (self.width - self.pad * 2) * n / columns;
+        let inset = (self.dpi / 96).max(1);
+        RECT {
+            left: x(col),
+            right: x(col + 1),
+            top: top + inset,
+            bottom: top + self.row - inset,
+        }
+    }
+
+    fn hit_row(&self, x: i32, y: i32) -> Option<usize> {
         let values = self.items.get()?;
+        if self.horizontal {
+            let count = self.visible_arabic_count();
+            for col in 0..count {
+                let cell = self.candidate_rect(col, count);
+                if (cell.left..cell.right).contains(&x) && (cell.top..cell.bottom).contains(&y) {
+                    return Some(self.offset() + col);
+                }
+            }
+            let footer = self.pad + if count > 0 { self.row + self.div_h } else { 0 };
+            return (self.has_latin_footer()
+                && (self.pad..self.width - self.pad).contains(&x)
+                && (footer..footer + self.footer_h).contains(&y))
+            .then_some(values.len());
+        }
         hit_index_with_footer(
             y,
             self.pad,
@@ -619,7 +687,7 @@ impl Menu {
         let badge_radius = px(5) as f32;
 
         // Divider line above pinned English/Latin footer
-        let mut footer_top = self.pad + visible_arabic as i32 * self.row;
+        let mut footer_top = self.pad + self.rows(visible_arabic as i32) * self.row;
         if self.has_latin_footer() && visible_arabic > 0 {
             let line_y = footer_top + self.div_h / 2;
             fill(
@@ -646,13 +714,8 @@ impl Menu {
         }
 
         for (row, (idx, _)) in values.iter().enumerate().skip(off).take(ps).enumerate() {
-            let top = self.pad + row as i32 * self.row;
-            let row_rect = RECT {
-                left: self.pad,
-                right: self.width - self.pad,
-                top: top + px(1),
-                bottom: top + self.row - px(1),
-            };
+            let row_rect = self.candidate_rect(row, visible_arabic);
+            let top = row_rect.top;
             let selected = idx == active_idx;
             let is_hovered = hovered == Some(idx);
 
@@ -886,15 +949,12 @@ impl Menu {
         let arabic_h = arabic_tm.tmHeight.max(self.font);
 
         for (row, (idx, value)) in values.iter().enumerate().skip(off).take(ps).enumerate() {
-            let top = self.pad + row as i32 * self.row;
-            let row_rect = RECT {
-                left: self.pad,
-                right: self.width - self.pad,
-                top: top + px(1),
-                bottom: top + self.row - px(1),
-            };
+            let row_rect = self.candidate_rect(row, visible_arabic);
+            let top = row_rect.top;
             let selected = idx == active_idx;
-            let key_text = if self.pick_mode == 1 {
+            let key_text = if self.raw_text.is_empty() {
+                "A".to_owned()
+            } else if self.pick_mode == 1 {
                 format!("A{}", idx + 1)
             } else {
                 format!("F{}", idx + 1)
@@ -935,6 +995,18 @@ impl Menu {
                     top: row_rect.top,
                     bottom: row_rect.bottom,
                 };
+                if !value.chars().any(|c| matches!(c, '\u{0600}'..='\u{06ff}')) {
+                    let mut text: Vec<_> = value.encode_utf16().collect();
+                    let mut bounds = text_rect;
+                    DrawTextW(
+                        dc,
+                        &mut text,
+                        &mut bounds,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    SelectObject(dc, prev_f);
+                    continue;
+                }
                 let b = HSTRING::from(value.as_str());
                 SetTextAlign(dc, TA_RIGHT | TA_RTLREADING);
                 let _ = ExtTextOutW(
@@ -1180,6 +1252,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     let menu = MENUS.with(|map| map.borrow().get(&(hwnd.0 as usize)).and_then(Weak::upgrade));
     if let Some(menu) = menu {
         match msg {
+            WM_TIMER if w.0 == 2 => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), 2);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 menu.poll();
                 return LRESULT(0);
@@ -1187,7 +1266,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
                 let y = (l.0 >> 16) as i16 as i32;
-                let next = menu.hit_row(y);
+                let next = menu.hit_row(l.0 as i16 as i32, y);
                 if menu.hover.replace(next) != next {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1212,8 +1291,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_LBUTTONDOWN => {
                 let y = (l.0 >> 16) as i16 as i32;
-                if unsafe { GetFocus() } == menu.owner
-                    && let Some(idx) = menu.hit_row(y)
+                if unsafe { GetForegroundWindow() } == menu.owner
+                    && let Some(idx) = menu.hit_row(l.0 as i16 as i32, y)
                 {
                     (menu.choose)(idx);
                 }
@@ -1326,6 +1405,7 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
             choose: Box::new(|_| {}),
             dark: true,
             pick_mode: 0,
+            horizontal: false,
             page_size: 4,
             font: 16,
             dpi: 96,
@@ -1342,6 +1422,26 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
         ],
         "ezayak",
     );
+    let mut mixed = make_menu(vec!["Hello".into(), "👋".into(), "أهلا".into()], "Hello");
+    Rc::get_mut(&mut mixed.0).unwrap().horizontal = true;
+    assert_eq!(mixed.chosen(None), Some(("Hello".into(), false)));
+    assert_eq!(mixed.chosen(Some(1)), Some(("👋".into(), false)));
+    assert_eq!(mixed.0.total_choices(), 3);
+    assert_eq!(mixed.0.total_height(), 44);
+    assert_eq!(mixed.0.hit_row(130, 17), Some(1));
+    assert_eq!(mixed.0.hit_row(203, 17), Some(2));
+    assert_eq!(mixed.0.hit_row(203, 50), None);
+    let mut strip = make_menu(
+        vec!["واحد".into(), "اثنين".into(), "ثلاثة".into(), "أربعة".into()],
+        "four",
+    );
+    let strip_menu = Rc::get_mut(&mut strip.0).unwrap();
+    strip_menu.horizontal = true;
+    strip_menu.page_size = 3;
+    strip.select(3);
+    assert_eq!(strip.0.hit_row(40, 17), Some(3));
+    assert_eq!(strip.0.hit_row(100, 50), Some(4));
+    assert_eq!(strip.0.hit_row(40, 42), None);
     // Default top choice is the first Arabic candidate
     assert_eq!(popup.chosen(None), Some(("إزيك".into(), true)));
     // Pressing Up once wraps straight to the pinned raw English/Latin typed word
@@ -1418,6 +1518,7 @@ fn popup_live_desktop_render() {
             choose: Box::new(move |idx| picked_cb.set(Some(idx))),
             dark: crate::config::dark(),
             pick_mode: 0,
+            horizontal: false,
             page_size: 4,
             font: size * dpi / 96,
             dpi,
@@ -1425,7 +1526,7 @@ fn popup_live_desktop_render() {
         create(&menu).unwrap();
         let popup = Popup(menu);
         let mut msg = MSG::default();
-        let hold_ms: u64 = std::env::var("SEVENARF_HOLD_POPUP_MS")
+        let hold_ms: u64 = std::env::var("ARAGLYPH_HOLD_POPUP_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(150);
@@ -1436,7 +1537,7 @@ fn popup_live_desktop_render() {
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        let hwnd = FindWindowW(w!("7arf.Menu.DBCC6B67"), w!("7arf")).unwrap();
+        let hwnd = FindWindowW(w!("Araglyph.Menu.DBCC6B67"), w!("Araglyph")).unwrap();
         assert!(IsWindowVisible(hwnd).as_bool());
         assert_eq!(GetFocus(), owner);
         let mut rect = RECT::default();

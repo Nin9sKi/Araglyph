@@ -1,17 +1,17 @@
-//! Dedicated native Windows 11 shell bridge thread for 7arf.
+//! Dedicated native Windows 11 shell bridge thread for Araglyph.
 //!
 //! Owns the OS-level services that must remain active even while the GPUI window
 //! is minimized to the system tray or when another application has focus:
-//! - Single-instance IPC (`7arf.Settings.DBCC6B67`, compatible with `--exit` and installer uninstall)
+//! - Single-instance IPC (`Araglyph.Settings.DBCC6B67`, also handles legacy `7arf` `--exit`)
 //! - System tray icon & native context menu (`Shell_NotifyIconW`)
 //! - Global hotkeys (`RegisterHotKey`)
-//! - Focus-preserving floating language indicator pill (`7arf.Language.DBCC6B67`)
-//!   styled directly from `sevenarf::design` with Windows 11 DWM rounded corners.
+//! - Focus-preserving floating language indicator pill (`Araglyph.Language.DBCC6B67`)
+//!   styled directly from `araglyph::design` with Windows 11 DWM rounded corners.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::app;
-use sevenarf::{config::*, design};
+use araglyph::{config::*, design};
 use std::{
     cell::{Cell, RefCell},
     sync::{
@@ -31,8 +31,9 @@ use windows::{
     core::*,
 };
 
-const MAIN_CLASS: PCWSTR = w!("7arf.Settings.DBCC6B67");
-const FLOAT_CLASS: PCWSTR = w!("7arf.Language.DBCC6B67");
+const MAIN_CLASS: PCWSTR = w!("Araglyph.Settings.DBCC6B67");
+const LEGACY_MAIN_CLASS: PCWSTR = w!("7arf.Settings.DBCC6B67");
+const FLOAT_CLASS: PCWSTR = w!("Araglyph.Language.DBCC6B67");
 const MSG_TRAY: u32 = WM_APP + 7;
 const MSG_SHOW_WINDOW: u32 = WM_APP + 10;
 const MSG_SYNC_HOTKEYS: u32 = WM_APP + 11;
@@ -58,28 +59,32 @@ pub enum ShellEvent {
 /// Check for an already running instance before starting GPUI.
 /// Returns `true` if this process handled the request (`--exit` or refocus) and should exit now.
 pub fn handle_existing_instance(mode: &str) -> bool {
-    // SAFETY: FindWindowW + PostMessageW against our unique window class name.
+    // SAFETY: FindWindowW + PostMessageW against our unique window class names.
     unsafe {
-        if let Ok(hwnd) = FindWindowW(MAIN_CLASS, None) {
-            if mode == "--exit" {
-                let mut pid = 0u32;
-                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                let proc_handle = if pid != 0 {
-                    OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()
-                } else {
-                    None
-                };
-                let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(999), LPARAM(0));
-                if let Some(h) = proc_handle {
-                    let _ = WaitForSingleObject(h, 3000);
-                    let _ = CloseHandle(h);
+        if mode == "--exit" {
+            for class in [MAIN_CLASS, LEGACY_MAIN_CLASS] {
+                if let Ok(hwnd) = FindWindowW(class, None) {
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    let proc_handle = if pid != 0 {
+                        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()
+                    } else {
+                        None
+                    };
+                    let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(999), LPARAM(0));
+                    if let Some(h) = proc_handle {
+                        let _ = WaitForSingleObject(h, 3000);
+                        let _ = CloseHandle(h);
+                    }
                 }
-            } else {
-                let _ = PostMessageW(Some(hwnd), MSG_SHOW_WINDOW, WPARAM(0), LPARAM(0));
             }
             return true;
         }
-        mode == "--exit"
+        if let Ok(hwnd) = FindWindowW(MAIN_CLASS, None) {
+            let _ = PostMessageW(Some(hwnd), MSG_SHOW_WINDOW, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        false
     }
 }
 
@@ -111,7 +116,7 @@ impl ShellBridge {
         let tray_slot = tray_ready.clone();
 
         let thread = thread::Builder::new()
-            .name("7arf Shell".into())
+            .name("Araglyph Shell".into())
             .spawn(move || {
                 // SAFETY: Dedicated STA thread owning our hidden message window and floating badge.
                 unsafe {
@@ -232,7 +237,7 @@ unsafe fn run_shell_loop(
     let helper = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         MAIN_CLASS,
-        w!("7arf"),
+        w!("Araglyph"),
         WS_OVERLAPPED,
         0,
         0,
@@ -247,7 +252,7 @@ unsafe fn run_shell_loop(
     let badge = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         FLOAT_CLASS,
-        w!("7arf"),
+        w!("Araglyph"),
         WS_POPUP,
         0,
         0,
@@ -295,7 +300,7 @@ unsafe fn update_tray(h: HWND, op: NOTIFY_ICON_MESSAGE) -> bool {
         hIcon: load_app_icon().unwrap_or_default(),
         ..Default::default()
     };
-    let tip = "7arf — Type Franco. Write Arabic.";
+    let tip = "Araglyph — One language. Two scripts.";
     for (dst, src) in n.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = src;
     }
@@ -483,7 +488,7 @@ unsafe fn paint_badge(h: HWND) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(
         dc,
-        COLORREF(if label_str == "7ARF" {
+        COLORREF(if label_str == "ARAG" {
             p.accent.colorref()
         } else {
             p.text.colorref()
@@ -662,22 +667,22 @@ unsafe extern "system" fn helper_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 && let Ok(menu) = CreatePopupMenu()
             {
                 let enabled_label = match app::enabled() {
-                    Ok(true) => w!("Disable 7arf"),
-                    Ok(false) => w!("Enable 7arf"),
-                    Err(_) => w!("Toggle 7arf"),
+                    Ok(true) => w!("Disable Araglyph"),
+                    Ok(false) => w!("Enable Araglyph"),
+                    Err(_) => w!("Toggle Araglyph"),
                 };
                 let ind_label = if number("Indicator", 0) != 0 {
                     w!("Hide floating indicator")
                 } else {
                     w!("Show floating indicator")
                 };
-                let _ = AppendMenuW(menu, MF_STRING, 100, w!("Open 7arf Settings"));
+                let _ = AppendMenuW(menu, MF_STRING, 100, w!("Open Araglyph Settings"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, 1100, enabled_label);
-                let _ = AppendMenuW(menu, MF_STRING, 1101, w!("Switch English / 7arf"));
+                let _ = AppendMenuW(menu, MF_STRING, 1101, w!("Switch English / Araglyph"));
                 let _ = AppendMenuW(menu, MF_STRING, 1102, ind_label);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, 999, w!("Exit 7arf"));
+                let _ = AppendMenuW(menu, MF_STRING, 999, w!("Exit Araglyph"));
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = SetForegroundWindow(h);

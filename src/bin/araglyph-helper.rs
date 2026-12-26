@@ -1,12 +1,13 @@
-//! Register and manage only 7arf's unique Windows TSF identifiers and categories.
-//! Supports Windows 10 and Windows 11 including modern Immersive / Windows Search contexts.
+//! Register and manage only Araglyph's unique Windows TSF identifiers and categories.
+//! Supports Windows 10 and Windows 11 including modern Immersive / Windows Search contexts,
+//! and safe recoverable migration from legacy 7arf installations.
 //! Built with the Windows GUI subsystem so no console window ever flashes during setup,
 //! repair, or uninstallation.
 
 #![windows_subsystem = "windows"]
 
-use sevenarf::maintenance::step;
-use sevenarf::tsf::{LANG, PROFILE, SERVICE};
+use araglyph::maintenance::{DLL_VER, PROFILE_NAME, step};
+use araglyph::tsf::{LANG, PROFILE, SERVICE};
 use std::path::PathBuf;
 use windows::{
     Win32::{Foundation::*, System::Com::*, UI::TextServices::*},
@@ -20,15 +21,16 @@ const CATEGORIES: &[GUID] = &[
 ];
 
 fn main() {
-    sevenarf::maintenance::run_helper(profile);
+    araglyph::maintenance::run_helper(profile);
 }
 
 fn profile() -> Result<()> {
     let mode = std::env::args().nth(1);
     match mode.as_deref() {
-        Some("preflight") => return sevenarf::maintenance::preflight(),
-        Some("enable") => return sevenarf::maintenance::switcher(true),
-        Some("disable") => return sevenarf::maintenance::switcher(false),
+        Some("preflight") => return araglyph::maintenance::preflight(),
+        Some("enable") => return araglyph::maintenance::switcher(true),
+        Some("disable") => return araglyph::maintenance::switcher(false),
+        Some("migrate-user") => return araglyph::maintenance::migrate_user_data(),
         Some("check-locks") => {
             let mut out_path: Option<PathBuf> = None;
             let mut paths: Vec<PathBuf> = Vec::new();
@@ -41,7 +43,7 @@ fn profile() -> Result<()> {
                 }
             }
             let refs: Vec<&std::path::Path> = paths.iter().map(PathBuf::as_path).collect();
-            let holders = sevenarf::maintenance::check_file_locks(&refs);
+            let holders = araglyph::maintenance::check_file_locks(&refs);
             let joined = holders.join("\r\n");
             if let Some(dest) = out_path {
                 let _ = std::fs::write(dest, &joined);
@@ -60,7 +62,7 @@ fn profile() -> Result<()> {
 
     let exe = std::env::current_exe()?;
     let directory = exe.parent().ok_or(E_FAIL)?;
-    if directory != sevenarf::maintenance::install_dir()? || !cfg!(target_pointer_width = "64") {
+    if directory != araglyph::maintenance::install_dir()? || !cfg!(target_pointer_width = "64") {
         return Err(E_ACCESSDENIED.into());
     }
 
@@ -71,16 +73,17 @@ fn profile() -> Result<()> {
             CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
         let old: ITfInputProcessorProfiles = mgr.cast()?;
         match mode.as_deref() {
-            Some("repair") => sevenarf::maintenance::repair(),
-            Some("register") => {
+            Some("repair") => araglyph::maintenance::repair(),
+            Some("restore-legacy") => {
+                // Used exclusively by installer rollback if upgrading from 7arf fails mid-way.
+                let dll_path = std::env::args()
+                    .nth(2)
+                    .ok_or_else(|| Error::new(E_INVALIDARG, "Missing legacy DLL path"))?;
                 let name: Vec<u16> = "7arf".encode_utf16().collect();
-                let path: Vec<u16> = directory
-                    .join(format!("sevenarf64-{}.dll", sevenarf::maintenance::DLL_VER))
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .collect();
+                let path: Vec<u16> = dll_path.encode_utf16().collect();
+                let _ = mgr.UnregisterProfile(&SERVICE, LANG, &PROFILE, 0);
                 step(
-                    "RegisterProfile",
+                    "RegisterProfile(restore legacy 7arf)",
                     mgr.RegisterProfile(
                         &SERVICE,
                         LANG,
@@ -94,6 +97,50 @@ fn profile() -> Result<()> {
                         0,
                     ),
                 )?;
+                for cat in CATEGORIES {
+                    let _ = categories.RegisterCategory(&SERVICE, cat, &SERVICE);
+                }
+                Ok(())
+            }
+            Some("register") => {
+                let is_upgrade = std::env::args().nth(2).as_deref() == Some("--upgrade");
+                let name: Vec<u16> = PROFILE_NAME.encode_utf16().collect();
+                let path: Vec<u16> = directory
+                    .join(format!("araglyph64-{DLL_VER}.dll"))
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect();
+
+                let register_profile = || -> Result<()> {
+                    step(
+                        "RegisterProfile",
+                        mgr.RegisterProfile(
+                            &SERVICE,
+                            LANG,
+                            &PROFILE,
+                            &name,
+                            &path,
+                            0,
+                            Default::default(),
+                            0,
+                            true,
+                            0,
+                        ),
+                    )
+                };
+
+                register_profile()?;
+
+                // Confirm that Windows displays "Araglyph" (e.g. after upgrading from legacy "7arf").
+                let desc = old
+                    .GetLanguageProfileDescription(&SERVICE, LANG, &PROFILE)
+                    .ok()
+                    .map(|b| b.to_string());
+                if desc.as_deref() != Some(PROFILE_NAME) {
+                    let _ = mgr.UnregisterProfile(&SERVICE, LANG, &PROFILE, 0);
+                    register_profile()?;
+                }
+
                 let result = (|| {
                     for cat in CATEGORIES {
                         step(
@@ -122,9 +169,20 @@ fn profile() -> Result<()> {
                             "Registered profile identity mismatch",
                         ));
                     }
+                    let confirmed = step(
+                        "GetLanguageProfileDescription",
+                        old.GetLanguageProfileDescription(&SERVICE, LANG, &PROFILE),
+                    )?
+                    .to_string();
+                    if confirmed != PROFILE_NAME {
+                        return Err(Error::new(
+                            HRESULT(0x8004a717u32 as i32),
+                            format!("Expected profile name '{PROFILE_NAME}', got '{confirmed}'"),
+                        ));
+                    }
                     Ok(())
                 })();
-                if result.is_err() && std::env::args().nth(2).as_deref() != Some("--upgrade") {
+                if result.is_err() && !is_upgrade {
                     for cat in CATEGORIES {
                         let _ = categories.UnregisterCategory(&SERVICE, cat, &SERVICE);
                     }

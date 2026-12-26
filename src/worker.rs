@@ -19,7 +19,7 @@ impl Worker {
     pub fn start() -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(4);
         std::thread::Builder::new()
-            .name("7arf Engine".into())
+            .name("Araglyph Engine".into())
             .spawn(move || {
                 let engine = Engine::connect()
                     .inspect_err(|e| crate::config::status("Engine", e.code()))
@@ -30,22 +30,21 @@ impl Worker {
                             && crate::config::number("Learn", 0) != 0
                             && let Ok(mut words) = crate::vocabulary::read()
                         {
-                            words.insert(('L', job.token.to_ascii_lowercase()), value);
+                            let key = job.token.to_ascii_lowercase();
+                            if crate::config::enabled("Phrases")
+                                && words.get(&('S', key.clone())) == Some(&value)
+                            {
+                                continue;
+                            }
+                            words.insert(('L', key), value);
                             let _ = crate::vocabulary::write(&words);
                         }
                         continue;
                     }
                     if let Some(active) = engine.as_ref() {
-                        match active.query_with_context(
-                            &job.token,
-                            job.prev_arabic.as_deref(),
-                            job.limit,
-                        ) {
+                        match active.suggest(&job.token, job.prev_arabic.as_deref(), job.limit) {
                             Ok(options) => {
-                                let mut merged =
-                                    crate::vocabulary::personalize(&job.token, options);
-                                merged.truncate(job.limit);
-                                let _ = job.reply.try_send(merged);
+                                let _ = job.reply.try_send(options);
                             }
                             Err(e) => {
                                 crate::config::status("Engine", e.code());

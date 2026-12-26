@@ -1,15 +1,9 @@
-# Build output
 /target/
 /dist/
-/build/
-
-# Temporary files
-*.log
-*.tmp
-
-# Sensitive files
-.env
-.env.*
-*.pfx
-*.p12
-*.key
+/.cargo/
+/local/
+*.pdb
+*.exe
+*.dll
+*.msi
+*.cab

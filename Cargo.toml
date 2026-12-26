@@ -1,22 +1,31 @@
 [package]
-name = "sevenarf"
-version = "0.2.0"
+name = "araglyph"
+version = "0.3.0"
 edition = "2024"
 authors = ["I.Y. (Nin9sKi) <https://github.com/Nin9sKi>"]
+description = "Native Franco Arabic transliteration for Windows."
 license-file = "LICENSE"
-repository = "https://github.com/Nin9sKi"
+repository = "https://github.com/Nin9sKi/Araglyph"
 publish = false
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [[bin]]
-name = "7arf-check"
+name = "araglyph-check"
 path = "src/check.rs"
 
 [[bin]]
-name = "7arf"
-path = "src/bin/7arf.rs"
+name = "araglyph-helper"
+path = "src/bin/araglyph-helper.rs"
+
+[[bin]]
+name = "araglyph-probe"
+path = "src/bin/araglyph-probe.rs"
+
+[[bin]]
+name = "Araglyph"
+path = "src/bin/araglyph.rs"
 required-features = ["gui"]
 
 [features]

@@ -1,18 +1,17 @@
-# 7arf 0.2.0 verification
+# Araglyph 0.3.0 Verification Status
 
-| Windows 11 x64 checks | Result |
+| Check (Windows 11 x64) | Result |
 | --- | --- |
-| Automated release tests | 18 passed on each architecture. Three additional tests are opt-in. |
-| Installed 32-bit and 64-bit services | COM creation, profile identity, registration categories, enabled state, TSF context lifecycle, key sink subscription and engine checks passed. |
-| Native RichEdit | Separate automated tests loaded the installed services and verified Enter, Space, Ctrl+Z, the configured Undo shortcut, punctuation restoration, standard shortcuts, disabled contexts and password masking. |
-| Discord and WhatsApp | A live Windows 11 test confirmed the chat typing, suggestion menu and Undo fixes after the update. |
-| Installation | Silent installation, same-version upgrade, repair check and uninstallation passed. A forced setup failure restored all eight staged files. |
-| Linguistic data | 1,837 entries, 5,844 spellings and 335 context pairs. The [160-query benchmark](reports/performance.md) returned no empty results. |
+| Automated unit & isolated TSF tests (x64 & x86) | **26/26 passed** on x64 and **26/26 passed** on x86 (0 warnings), plus **1/1** desktop app test (GitHub release version parsing/comparison). |
+| Isolated end-to-end TSF tests for all 8 v0.3.0 features & Undo | Passed on both x64 and x86 via headless RichEdit TSF (`isolated_optional_features_richedit` & `undo_utf16_matches_nbsp_and_exact_text`): smart English detection (including Franco `we` preservation), sentence-aware suggestions (`kol sana wenta tayeb` → `كل سنة وأنت طيب`), automatic typo correction (`ezyaak` → `إزيك`, preserving `welketab`), personal shortcuts (`brb` → `راجع حالاً`), emoji suggestions (`mabrook` → `🎉`), compact horizontal navigation (`→` + Enter), per-app pause/resume (`Ctrl+Alt+F10`), automatic local backup/restore of preferences and vocabulary, and `Ctrl+Alt+Z` (`UndoKey=90`) restoration with both Left Alt and Right Alt plus NBSP (`0x00A0`) space matching. |
+| Installed 32-bit and 64-bit services (`probe64.exe`, `probe32.exe`) | Passed on both architectures: COM creation, `AraglyphCheckEngine` DLL export, installed disk dictionaries, profile identity, displayed Windows profile name (`Araglyph`), all three required TSF categories, enabled user state, and headless key-sink lifecycle. |
+| Installed RichEdit COM tests (`installed_richedit`, x64 & x86) | Passed on both architectures loading the real installed `araglyph64-030.dll` and `araglyph32-030.dll`: Enter/Space commits, `Ctrl+Z` and configured Undo restoration, Arabic punctuation, `Ctrl+A/C/V/X/Z` passthrough, disabled contexts, and masked password protection. |
+| Desktop companion (`Araglyph.exe`) | `--smoke` rendered all 6 GPUI settings pages and exited `0` (2.41 s). Steady-state 3-second tray idle measured **0.00 ms CPU**, **73.7 MB** working set / **74.3 MB** private memory, and clean `--exit`. |
+| Migration, rollback, upgrade, repair & uninstall | Verified on Windows 11 x64: forced rollback during 7arf v0.3.0 → Araglyph v0.3.0 restored 7arf cleanly (`exit 7`); full migration upgraded in place with `exit 0`, preserved all 9 user registry settings, renamed Windows TSF profile to `Araglyph` without duplicates, and removed `C:\Program Files\7arf` and legacy Start Menu/registry entries; same-version upgrade, `repair`, clean uninstall, and clean reinstall all passed with `exit 0`, `Need to restart Windows? No`, zero unrelated keyboard changes, and `8/8` installed payload SHA-256 hash matches. |
+| Offline engine benchmark (160 queries, 1,837 entries, 5,844 variants, 335 bigrams) | 969 candidates, 0 empty results. x64: 8.83 ms startup, 11 µs median, 48 µs p95, 106 µs max. x86: 12.29 ms startup, 16 µs median, 82 µs p95, 156 µs max. |
+| PE import & subsystem audit | Both TSF DLLs import standard Windows DLLs only (zero Maren, VC90, or network DLLs). `Araglyph.exe`, `araglyph-helper.exe`, `probe64.exe`, and `probe32.exe` all use the Windows GUI subsystem (zero console windows during setup). |
+| Windows Defender scan | `MpCmdRun.exe` scanned `dist/` (including `Araglyph-Setup.exe` and all binaries): **0 threats found** (`exit 0`). Installer is unsigned. |
 
-## Scope
-
-Setup uses a private keystroke manager to verify the service’s subscription without taking focus. The RichEdit tests call the key sink directly. Neither test demonstrates physical keyboard input in another application.
-
-Live checks in Notepad, browsers, Office and Windows Search remain open. The two visible desktop tests were excluded from this run. Windows 10, a fresh system without an Arabic layout, older-version upgrades, separate administrator accounts and physical monitor transitions also need validation.
-
-See [compatibility](reports/compatibility.md) for more detail.
+## Scope & Open Live Checks
+- Automated and installed RichEdit tests exercise the real COM/TSF services directly through `ITfKeyEventSink` without injecting physical desktop keystrokes into third-party windows.
+- Live physical typing across third-party desktop apps (Notepad, Chrome/Edge/Firefox, Discord, WhatsApp, Office, Windows Search), Windows 10 clean-VM installation without an Arabic language pack, separate administrator accounts, and physical multi-monitor hot-plug transitions should be verified interactively on target machines.

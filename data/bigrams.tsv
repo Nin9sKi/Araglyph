@@ -1,6 +1,6 @@
-# 7arf Context-Aware Arabic Bigram Transitions
+# Araglyph Context-Aware Arabic Bigram Transitions
 # Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved.
-# Licensed under the 7arf Non-Commercial License v1.0 (7arf-NC 1.0) — see LICENSE.
+# Licensed under the Araglyph Non-Commercial License v1.0 (Araglyph-NC 1.0) — see LICENSE.
 # Format: prev_arabic<TAB>next_arabic<TAB>score_boost
 صباح	الخير	35
 صباح	النور	32

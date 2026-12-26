@@ -22,8 +22,7 @@ $fxcShim = Join-Path $root 'target\fxc_shim.exe'
 $fxcSrc = Join-Path $root 'tools\fxc_shim.rs'
 if ((Test-Path $fxcSrc) -and (!(Test-Path $fxcShim) -or (Get-Item $fxcSrc).LastWriteTime -gt (Get-Item $fxcShim).LastWriteTime)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $fxcShim) | Out-Null
-    $shaderArgs = @('--target', $x64, '-C', 'linker=x86_64-w64-mingw32-clang.exe', '-O', $fxcSrc, '-o', $fxcShim)
-    & rustc @shaderArgs
+    & rustc --target $x64 -C linker=x86_64-w64-mingw32-clang.exe -O $fxcSrc -o $fxcShim
     if ($LASTEXITCODE) { throw 'Failed to compile fxc_shim.exe' }
 }
 if (Test-Path $fxcShim) {

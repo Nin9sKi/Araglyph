@@ -71,7 +71,7 @@ pub struct Palette {
     pub text_muted: Rgb,
     /// Quiet captions, keycap hints, and version metadata.
     pub text_subtle: Rgb,
-    /// Signature 7arf cyan brand accent.
+    /// Signature Araglyph cyan brand accent (`#00D8F0`).
     pub accent: Rgb,
     /// Brand accent hover state.
     pub accent_hover: Rgb,
@@ -81,7 +81,7 @@ pub struct Palette {
     pub accent_foreground: Rgb,
     /// Soft tinted fill behind selected sidebar item, active candidate row, or accent badge.
     pub accent_soft: Rgb,
-    /// Bright indicator bar / brand mark cyan (`#00D9FF`).
+    /// Signature brand mark cyan (`#00D8F0`).
     pub brand_cyan: Rgb,
     /// Semantic status colors.
     pub success: Rgb,
@@ -99,7 +99,7 @@ pub struct Palette {
     pub popup_index_selected_bg: Rgb,
 }
 
-/// Refined graphite dark palette inspired by Zed, Zen Browser, Arke, and Windows 11 Mica Dark.
+/// Refined graphite dark palette for Windows 11 Mica Dark with Araglyph Cyan `#00D8F0`.
 pub const DARK: Palette = Palette {
     is_dark: true,
     canvas: Rgb(0x111317),
@@ -114,12 +114,12 @@ pub const DARK: Palette = Palette {
     text: Rgb(0xF2F5F9),
     text_muted: Rgb(0x95A0B2),
     text_subtle: Rgb(0x697386),
-    accent: Rgb(0x00D9FF),
-    accent_hover: Rgb(0x33E2FF),
-    accent_active: Rgb(0x00B8DB),
+    accent: Rgb(0x00D8F0),
+    accent_hover: Rgb(0x33E3F7),
+    accent_active: Rgb(0x00B5CC),
     accent_foreground: Rgb(0x06141A),
-    accent_soft: Rgb(0x152B36),
-    brand_cyan: Rgb(0x00D9FF),
+    accent_soft: Rgb(0x142B35),
+    brand_cyan: Rgb(0x00D8F0),
     success: Rgb(0x34D399),
     success_soft: Rgb(0x122A22),
     warning: Rgb(0xFBBF24),
@@ -129,12 +129,12 @@ pub const DARK: Palette = Palette {
     info: Rgb(0x38BDF8),
     popup_bg: Rgb(0x191D24),
     popup_border: Rgb(0x2F3746),
-    popup_selected: Rgb(0x1B313E),
+    popup_selected: Rgb(0x1A313D),
     popup_index_bg: Rgb(0x232934),
-    popup_index_selected_bg: Rgb(0x00D9FF),
+    popup_index_selected_bg: Rgb(0x00D8F0),
 };
 
-/// Crisp alabaster light palette inspired by Windows 11 Mica Light and Zen/Arke light surfaces.
+/// Crisp alabaster light palette for Windows 11 Mica Light with accessible cyan contrast.
 pub const LIGHT: Palette = Palette {
     is_dark: false,
     canvas: Rgb(0xF6F8FB),
@@ -149,12 +149,12 @@ pub const LIGHT: Palette = Palette {
     text: Rgb(0x131922),
     text_muted: Rgb(0x566274),
     text_subtle: Rgb(0x7E8A9C),
-    accent: Rgb(0x0085B3),
-    accent_hover: Rgb(0x007199),
-    accent_active: Rgb(0x005E80),
+    accent: Rgb(0x0082A3),
+    accent_hover: Rgb(0x006F8C),
+    accent_active: Rgb(0x005C75),
     accent_foreground: Rgb(0xFFFFFF),
-    accent_soft: Rgb(0xE3F5FC),
-    brand_cyan: Rgb(0x00B8DF),
+    accent_soft: Rgb(0xE2F6FA),
+    brand_cyan: Rgb(0x00B8D4),
     success: Rgb(0x15803D),
     success_soft: Rgb(0xE7F8EE),
     warning: Rgb(0xB45309),
@@ -164,9 +164,9 @@ pub const LIGHT: Palette = Palette {
     info: Rgb(0x0284C7),
     popup_bg: Rgb(0xFCFDFF),
     popup_border: Rgb(0xD3DCE8),
-    popup_selected: Rgb(0xE3F4FC),
+    popup_selected: Rgb(0xE2F5FA),
     popup_index_bg: Rgb(0xEDF1F7),
-    popup_index_selected_bg: Rgb(0x0085B3),
+    popup_index_selected_bg: Rgb(0x0082A3),
 };
 
 /// Resolve the active palette for dark or light mode.
@@ -220,16 +220,17 @@ mod tests {
 
     #[test]
     fn rgb_to_colorref_swaps_red_and_blue() {
-        assert_eq!(Rgb(0x00D9FF).colorref(), 0x00FFD900);
+        assert_eq!(Rgb(0x00D8F0).colorref(), 0x00F0D800);
         assert_eq!(Rgb(0x112233).colorref(), 0x00332211);
         assert_eq!(Rgb(0x112233).with_alpha(0xCC), 0x112233CC);
-        assert_eq!(Rgb(0x00D9FF).argb(0x80), 0x8000D9FF);
+        assert_eq!(Rgb(0x00D8F0).argb(0x80), 0x8000D8F0);
     }
 
     #[test]
     fn palettes_preserve_dark_light_invariants() {
         assert!(palette(true).is_dark);
         assert!(!palette(false).is_dark);
+        assert_eq!(DARK.brand_cyan, Rgb(0x00D8F0));
         assert_ne!(DARK.canvas, LIGHT.canvas);
         assert_ne!(DARK.text, LIGHT.text);
     }

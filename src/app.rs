@@ -1,9 +1,12 @@
-use sevenarf::{config::*, tsf::*, vocabulary as vocab};
-use std::path::{Path, PathBuf};
+use araglyph::{config::*, tsf::*, vocabulary as vocab};
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+};
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, DataExchange::*, Memory::*, Registry::*},
+        System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Registry::*},
         UI::{
             Controls::Dialogs::*, Input::KeyboardAndMouse::*, TextServices::*,
             WindowsAndMessaging::*,
@@ -11,6 +14,8 @@ use windows::{
     },
     core::*,
 };
+
+pub const RELEASES_URL: &str = "https://github.com/Nin9sKi/Araglyph/releases";
 
 #[derive(Clone, Debug)]
 pub struct HealthItem {
@@ -27,6 +32,14 @@ pub struct DiagnosticsReport {
     pub tsf_registered: bool,
     pub tsf_enabled: bool,
     pub active_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateResult {
+    UpToDate { latest: String },
+    Available { latest: String, url: String },
+    NotPublished,
+    Error(String),
 }
 
 pub fn profiles() -> Result<ITfInputProcessorProfiles> {
@@ -63,14 +76,14 @@ pub fn enabled() -> Result<bool> {
 }
 
 pub fn toggle() -> Result<()> {
-    sevenarf::maintenance::switcher(!enabled()?)
+    araglyph::maintenance::switcher(!enabled()?)
 }
 
 pub fn set_enabled(enable: bool) -> Result<()> {
     if enabled()? == enable {
         return Ok(());
     }
-    sevenarf::maintenance::switcher(enable)
+    araglyph::maintenance::switcher(enable)
 }
 
 pub fn is_preferred_arabic() -> bool {
@@ -89,7 +102,7 @@ pub fn is_preferred_arabic() -> bool {
 pub fn prefer() -> Result<()> {
     unsafe {
         if !enabled()? {
-            return Err(Error::new(E_FAIL, "Enable 7arf first"));
+            return Err(Error::new(E_FAIL, "Enable Araglyph first"));
         }
         let mgr = profiles()?;
         mgr.SetDefaultLanguageProfile(LANG, &SERVICE, &PROFILE)?;
@@ -124,7 +137,7 @@ pub fn label() -> String {
         0x40c => "FRA".into(),
         LANG => match active() {
             Ok(a) if a.langid == LANG && a.clsid == SERVICE && a.guidProfile == PROFILE => {
-                "7ARF".into()
+                "ARAG".into()
             }
             Ok(a) if a.langid == LANG && a.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT => {
                 "ARA".into()
@@ -138,12 +151,12 @@ pub fn label() -> String {
 pub fn switch() -> Result<()> {
     unsafe {
         if !enabled()? {
-            return Err(Error::new(E_FAIL, "7arf is disabled"));
+            return Err(Error::new(E_FAIL, "Araglyph is disabled"));
         }
         let mgr = profiles()?.cast::<ITfInputProcessorProfileMgr>()?;
         let mut layouts = [HKL::default(); 128];
         let n = GetKeyboardLayoutList(Some(&mut layouts)).max(0) as usize;
-        if label() == "7ARF" {
+        if label() == "ARAG" {
             // Switch back to English (US) if present, or any non-Arabic layout.
             let target = layouts[..n]
                 .iter()
@@ -204,7 +217,7 @@ pub fn autostart() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN,
-            w!("7arf"),
+            w!("Araglyph"),
             RRF_RT_REG_SZ,
             None,
             None,
@@ -224,15 +237,16 @@ pub fn set_autostart(enable: bool) -> Result<()> {
 pub fn startup() -> Result<()> {
     unsafe {
         if autostart() {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("7arf")).ok()
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Araglyph")).ok()
         } else {
             let cmd = format!("\"{}\" --tray\0", std::env::current_exe()?.display())
                 .encode_utf16()
                 .collect::<Vec<_>>();
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("7arf"));
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 RUN,
-                w!("7arf"),
+                w!("Araglyph"),
                 REG_SZ.0,
                 Some(cmd.as_ptr().cast()),
                 cmd.len() as u32 * 2,
@@ -242,30 +256,241 @@ pub fn startup() -> Result<()> {
     }
 }
 
-/// Optional Windows 11 Mica backdrop preference stored separately from `config::OPTIONS`
-/// so portable `.7arf` backup files remain 100% compatible with previous versions.
 pub fn backdrop_mica() -> bool {
-    number("MicaBackdrop", 1) != 0
+    mica_backdrop()
 }
 
 pub fn set_backdrop_mica(enable: bool) -> Result<()> {
-    let v = u32::from(enable);
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\7arf"),
-            w!("MicaBackdrop"),
-            REG_DWORD.0,
-            Some((&raw const v).cast()),
-            4,
-        )
-        .ok()
+    set_mica_backdrop(enable)
+}
+
+/// On-demand manual GitHub Releases update checker (only triggered by user click in Diagnostics).
+/// Loads Windows' built-in `winhttp.dll` dynamically from System32 — zero external dependencies,
+/// zero background network calls, and never linked into the offline TSF typing DLLs.
+pub fn check_github_release() -> UpdateResult {
+    let current = env!("CARGO_PKG_VERSION");
+    match fetch_latest_release_json() {
+        Ok((200, body)) => {
+            let Some(tag) = extract_json_string(&body, "tag_name") else {
+                return UpdateResult::Error("Unexpected response from GitHub Releases.".into());
+            };
+            let url = extract_json_string(&body, "html_url")
+                .filter(|u| u.starts_with("https://github.com/Nin9sKi/Araglyph/releases"))
+                .unwrap_or_else(|| RELEASES_URL.to_owned());
+            if is_newer_version(&tag, current) {
+                UpdateResult::Available { latest: tag, url }
+            } else {
+                UpdateResult::UpToDate { latest: tag }
+            }
+        }
+        Ok((404, _)) => UpdateResult::NotPublished,
+        Ok((code, _)) => UpdateResult::Error(format!("GitHub returned HTTP {code}.")),
+        Err(msg) => UpdateResult::Error(msg),
     }
+}
+
+fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
+    type HInternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    unsafe {
+        let lib = LoadLibraryExW(w!("winhttp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map_err(|_| "Windows HTTP service is unavailable.".to_owned())?;
+
+        let result = (|| -> std::result::Result<(u32, String), String> {
+            let open: unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, u32) -> HInternet =
+                std::mem::transmute(
+                    GetProcAddress(lib, s!("WinHttpOpen"))
+                        .ok_or_else(|| "Missing WinHttpOpen".to_owned())?,
+                );
+            let set_timeouts: unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> BOOL =
+                std::mem::transmute(
+                    GetProcAddress(lib, s!("WinHttpSetTimeouts"))
+                        .ok_or_else(|| "Missing WinHttpSetTimeouts".to_owned())?,
+                );
+            let connect: unsafe extern "system" fn(HInternet, PCWSTR, u16, u32) -> HInternet =
+                std::mem::transmute(
+                    GetProcAddress(lib, s!("WinHttpConnect"))
+                        .ok_or_else(|| "Missing WinHttpConnect".to_owned())?,
+                );
+            let open_req: unsafe extern "system" fn(
+                HInternet,
+                PCWSTR,
+                PCWSTR,
+                PCWSTR,
+                PCWSTR,
+                *const PCWSTR,
+                u32,
+            ) -> HInternet = std::mem::transmute(
+                GetProcAddress(lib, s!("WinHttpOpenRequest"))
+                    .ok_or_else(|| "Missing WinHttpOpenRequest".to_owned())?,
+            );
+            let send_req: unsafe extern "system" fn(
+                HInternet,
+                PCWSTR,
+                u32,
+                *const c_void,
+                u32,
+                u32,
+                usize,
+            ) -> BOOL = std::mem::transmute(
+                GetProcAddress(lib, s!("WinHttpSendRequest"))
+                    .ok_or_else(|| "Missing WinHttpSendRequest".to_owned())?,
+            );
+            let recv_resp: unsafe extern "system" fn(HInternet, *mut c_void) -> BOOL =
+                std::mem::transmute(
+                    GetProcAddress(lib, s!("WinHttpReceiveResponse"))
+                        .ok_or_else(|| "Missing WinHttpReceiveResponse".to_owned())?,
+                );
+            let query_hdrs: unsafe extern "system" fn(
+                HInternet,
+                u32,
+                PCWSTR,
+                *mut c_void,
+                *mut u32,
+                *mut u32,
+            ) -> BOOL = std::mem::transmute(
+                GetProcAddress(lib, s!("WinHttpQueryHeaders"))
+                    .ok_or_else(|| "Missing WinHttpQueryHeaders".to_owned())?,
+            );
+            let read_data: unsafe extern "system" fn(HInternet, *mut u8, u32, *mut u32) -> BOOL =
+                std::mem::transmute(
+                    GetProcAddress(lib, s!("WinHttpReadData"))
+                        .ok_or_else(|| "Missing WinHttpReadData".to_owned())?,
+                );
+            let close_handle: unsafe extern "system" fn(HInternet) -> BOOL = std::mem::transmute(
+                GetProcAddress(lib, s!("WinHttpCloseHandle"))
+                    .ok_or_else(|| "Missing WinHttpCloseHandle".to_owned())?,
+            );
+
+            let agent = HSTRING::from(concat!("Araglyph/", env!("CARGO_PKG_VERSION")));
+            let session = open(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if session.is_null() {
+                return Err("Could not initialize Windows HTTP session.".into());
+            }
+            let _ = set_timeouts(session, 5000, 5000, 5000, 5000);
+
+            let conn = connect(session, w!("api.github.com"), 443, 0);
+            if conn.is_null() {
+                let _ = close_handle(session);
+                return Err("Could not reach GitHub (you may be offline).".into());
+            }
+
+            let req = open_req(
+                conn,
+                w!("GET"),
+                w!("/repos/Nin9sKi/Araglyph/releases/latest"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if req.is_null() {
+                let _ = close_handle(conn);
+                let _ = close_handle(session);
+                return Err("Could not create update request.".into());
+            }
+
+            let headers = w!("Accept: application/vnd.github+json\r\n");
+            let ok = send_req(req, headers, u32::MAX, std::ptr::null(), 0, 0, 0).as_bool()
+                && recv_resp(req, std::ptr::null_mut()).as_bool();
+            if !ok {
+                let _ = close_handle(req);
+                let _ = close_handle(conn);
+                let _ = close_handle(session);
+                return Err("Could not reach GitHub (offline or blocked).".into());
+            }
+
+            let mut status_code = 0u32;
+            let mut status_size = size_of::<u32>() as u32;
+            let _ = query_hdrs(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                (&raw mut status_code).cast(),
+                &mut status_size,
+                std::ptr::null_mut(),
+            );
+
+            let mut body = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while body.len() < 65_536 {
+                let mut got = 0u32;
+                if !read_data(req, chunk.as_mut_ptr(), chunk.len() as u32, &mut got).as_bool()
+                    || got == 0
+                {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..got as usize]);
+            }
+
+            let _ = close_handle(req);
+            let _ = close_handle(conn);
+            let _ = close_handle(session);
+
+            Ok((status_code, String::from_utf8_lossy(&body).into_owned()))
+        })();
+
+        let _ = FreeLibrary(lib);
+        result
+    }
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    matches!(
+        (parse_semver(latest), parse_semver(current)),
+        (Some(l), Some(c)) if l > c
+    )
 }
 
 pub fn inspect_diagnostics() -> DiagnosticsReport {
     let mut items = Vec::new();
-    let mut text = String::from("7arf 0.2.0 (GPUI · Standalone Rust Engine)\r\n");
+    let mut text = format!(
+        "Araglyph {} (GPUI · Standalone Rust Engine)\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
     for component in ["Activation", "Edit", "Scope", "Engine"] {
         let code = last(component);
@@ -313,7 +538,10 @@ pub fn inspect_diagnostics() -> DiagnosticsReport {
             });
             let ok = code.0 == 0 && machine == Some(expected_pe);
             let short_arch = if expected_pe == 0x8664 { "x64" } else { "x86" };
-            text += &format!("{short_arch} COM  Win32={}   PE={machine:X?}   {file}\r\n", code.0);
+            text += &format!(
+                "{short_arch} COM  Win32={}   PE={machine:X?}   {file}\r\n",
+                code.0
+            );
             items.push(HealthItem {
                 label: label_arch.to_owned(),
                 status: if ok {
@@ -334,9 +562,14 @@ pub fn inspect_diagnostics() -> DiagnosticsReport {
 
         let reg = registered();
         let en = enabled();
+        let desc = profiles()
+            .and_then(|p| p.GetLanguageProfileDescription(&SERVICE, LANG, &PROFILE))
+            .ok()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
         tsf_registered = reg.is_ok();
         tsf_enabled = matches!(en, Ok(true));
-        text += &format!("ar-EG TSF  {reg:?}   Enabled  {en:?}\r\n");
+        text += &format!("ar-EG TSF  {reg:?}   Enabled  {en:?}   Name  {desc}\r\n");
         items.push(HealthItem {
             label: "Arabic (Egypt) TSF Profile".into(),
             status: if tsf_enabled {
@@ -347,7 +580,10 @@ pub fn inspect_diagnostics() -> DiagnosticsReport {
                 "Not Registered".into()
             },
             ok: tsf_registered,
-            detail: format!("LANGID 0x0C01 · Active keyboard: {active_label}"),
+            detail: format!(
+                "Profile: {} · LANGID 0x0C01 · Active keyboard: {active_label}",
+                if desc.is_empty() { "Araglyph" } else { &desc }
+            ),
         });
 
         match active() {
@@ -361,7 +597,7 @@ pub fn inspect_diagnostics() -> DiagnosticsReport {
         }
     }
 
-    let engine_check = sevenarf::Engine::connect().and_then(|e| {
+    let engine_check = araglyph::Engine::connect().and_then(|e| {
         let stats = e.stats();
         let sample = e.query("ezayak")?;
         Ok((stats, sample))
@@ -449,11 +685,13 @@ pub fn pick_file(hwnd: HWND, save: bool, words: bool) -> Result<Option<PathBuf>>
             lpstrFile: PWSTR(buf.as_mut_ptr()),
             nMaxFile: 1024,
             lpstrFilter: if words {
-                w!("7arf vocabulary (*.tsv)\0*.tsv\0")
+                w!("Araglyph vocabulary (*.tsv)\0*.tsv\0")
+            } else if save {
+                w!("Araglyph backup (*.araglyph)\0*.araglyph\0")
             } else {
-                w!("7arf backup (*.7arf)\0*.7arf\0")
+                w!("Araglyph / 7arf backup (*.araglyph;*.7arf)\0*.araglyph;*.7arf\0")
             },
-            lpstrDefExt: if words { w!("tsv") } else { w!("7arf") },
+            lpstrDefExt: if words { w!("tsv") } else { w!("araglyph") },
             Flags: OFN_NOCHANGEDIR
                 | OFN_PATHMUSTEXIST
                 | if save {
@@ -497,29 +735,6 @@ pub fn load_file(path: &Path, words: bool) -> Result<()> {
     }
 }
 
-#[allow(dead_code)]
-pub fn transfer(hwnd: HWND, save: bool, words: bool) -> Result<()> {
-    let Some(path) = pick_file(hwnd, save, words)? else {
-        return Ok(());
-    };
-    if save {
-        save_file(&path, words)
-    } else {
-        unsafe {
-            if MessageBoxW(
-                Some(hwnd),
-                w!("Replace your current data with this file?"),
-                w!("7arf"),
-                MB_YESNO | MB_DEFBUTTON2,
-            ) != IDYES
-            {
-                return Ok(());
-            }
-        }
-        load_file(&path, words)
-    }
-}
-
 pub fn cycle(key: &str, step: u32) -> Result<()> {
     let &(_, default, min, max) = OPTIONS.iter().find(|o| o.0 == key).ok_or(E_INVALIDARG)?;
     let next = number(key, default).saturating_add(step);
@@ -527,20 +742,20 @@ pub fn cycle(key: &str, step: u32) -> Result<()> {
 }
 
 pub fn repair_plan() -> Result<Vec<u32>> {
-    sevenarf::maintenance::preflight()?;
+    araglyph::maintenance::preflight()?;
     registered()?;
-    sevenarf::maintenance::missing()
+    araglyph::maintenance::missing()
 }
 
 pub fn execute_repair(h: HWND, plan: &[u32]) -> Result<String> {
-    use sevenarf::maintenance::*;
+    use araglyph::maintenance::*;
     use windows::Win32::{System::Threading::*, UI::Shell::*};
     let before = languages()?;
     if plan.is_empty() {
         activation()?;
     } else {
         unsafe {
-            let helper = HSTRING::from(install_dir()?.join("profile-trial.exe").as_os_str());
+            let helper = HSTRING::from(install_dir()?.join("araglyph-helper.exe").as_os_str());
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
                 hwnd: h,
@@ -577,30 +792,21 @@ pub fn execute_repair(h: HWND, plan: &[u32]) -> Result<String> {
     Ok("Both 32-bit and 64-bit activation tests passed. Keyboard layouts are unchanged.".into())
 }
 
-#[allow(dead_code)]
-pub fn review(h: HWND) -> Result<()> {
-    let plan = repair_plan()?;
-    let question = if plan.is_empty() {
-        "Both COM registrations are present. Test 32-bit and 64-bit activation without making changes?".to_owned()
-    } else {
-        format!(
-            "Restore missing 7arf COM entries for {plan:?} bit applications and test activation? Windows will request administrator permission."
-        )
-    };
-    unsafe {
-        if MessageBoxW(
-            Some(h),
-            &HSTRING::from(question),
-            w!("Repair 7arf"),
-            MB_YESNO | MB_DEFBUTTON2,
-        ) != IDYES
-        {
-            return Ok(());
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_release_json_and_compares_versions() {
+        let sample = r#"{"tag_name": "v0.4.0", "html_url": "https://github.com/Nin9sKi/Araglyph/releases/tag/v0.4.0"}"#;
+        assert_eq!(extract_json_string(sample, "tag_name").as_deref(), Some("v0.4.0"));
+        assert_eq!(
+            extract_json_string(sample, "html_url").as_deref(),
+            Some("https://github.com/Nin9sKi/Araglyph/releases/tag/v0.4.0")
+        );
+        assert!(is_newer_version("v0.3.1", "0.3.0"));
+        assert!(is_newer_version("0.4.0", "0.3.0"));
+        assert!(!is_newer_version("v0.3.0", "0.3.0"));
+        assert!(!is_newer_version("v0.2.9", "0.3.0"));
     }
-    let msg = execute_repair(h, &plan)?;
-    unsafe {
-        MessageBoxW(Some(h), &HSTRING::from(msg), w!("7arf"), MB_OK);
-    }
-    Ok(())
 }

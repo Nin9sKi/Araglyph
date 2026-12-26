@@ -1,9 +1,9 @@
 # Third-Party Open-Source Licenses & Attributions
 
-7arf itself is Copyright (c) 2026 I.Y. (Nin9sKi) and licensed under the
-**7arf Non-Commercial License v1.0 (7arf-NC 1.0)** (see `LICENSE`).
+Araglyph itself is Copyright (c) 2026 I.Y. (Nin9sKi) and licensed under the
+**Araglyph Non-Commercial License v1.0 (Araglyph-NC 1.0)** (see `LICENSE`).
 
-7arf incorporates or links against the following independent third-party
+Araglyph incorporates or links against the following independent third-party
 open-source projects. Each third-party component remains governed strictly by
 its own permissive license and copyright holders:
 
@@ -31,5 +31,5 @@ permissive open-source license (`MIT`, `Apache-2.0`, `BSD-2-Clause`,
 `Unlicense`), with zero copyleft (GPL/LGPL/AGPL) crates.
 
 ## Fonts & Dictionaries
-- **Fonts:** 7arf uses built-in Windows system fonts (`Segoe UI`, `Cascadia Mono`, `Consolas`) and bundles no third-party font files.
-- **Dictionaries (`data/lexicon.tsv`, `data/bigrams.tsv`):** Authored specifically for 7arf and governed by `LICENSE` (`7arf-NC 1.0`).
+- **Fonts:** Araglyph uses built-in Windows system fonts (`Segoe UI`, `Cascadia Mono`, `Consolas`) and bundles no third-party font files.
+- **Dictionaries (`data/lexicon.tsv`, `data/bigrams.tsv`):** Authored specifically for Araglyph as independent first-party linguistic data and governed by `LICENSE` (`Araglyph-NC 1.0`). Contains zero Microsoft Maren or third-party proprietary dictionaries, binaries, or assets.

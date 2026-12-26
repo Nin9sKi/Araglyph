@@ -1,8 +1,9 @@
-//! 7arf Desktop Settings Application — GPU-accelerated with GPUI & GPUI Component.
+//! Araglyph Desktop Settings Application — GPU-accelerated with GPUI & GPUI Component.
 //!
+//! Native Franco Arabic transliteration for Windows. One language. Two scripts.
 //! Preserves all CLI flags (`--exit`, `--tray`, `--smoke`), single-instance behavior,
 //! Windows 11 system tray, global shortcuts, floating language indicator, and
-//! 100% compatibility with existing user settings and `.7arf` backups.
+//! 100% compatibility with `.araglyph` and legacy `.7arf` backups.
 
 #![windows_subsystem = "windows"]
 
@@ -11,18 +12,18 @@ mod app;
 #[path = "../ui/mod.rs"]
 mod ui;
 
+use araglyph::design::metrics;
 use gpui::{
     AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::{Root, TitleBar};
-use sevenarf::design::metrics;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 use ui::{
-    app_view::{Page, SevenArfApp},
-    assets::SevenArfAssets,
+    app_view::{AraglyphApp, Page},
+    assets::AraglyphAssets,
     shell::{ShellBridge, handle_existing_instance},
 };
 use windows::Win32::{
@@ -54,7 +55,7 @@ fn main() {
     let shell_for_window = shell_arc.clone();
 
     let mica = app::backdrop_mica();
-    let application = gpui_platform::application().with_assets(SevenArfAssets);
+    let application = gpui_platform::application().with_assets(AraglyphAssets);
 
     application.run(move |cx| {
         gpui_component::init(cx);
@@ -89,7 +90,7 @@ fn main() {
             },
             move |window, cx| {
                 let app_view =
-                    cx.new(|cx| SevenArfApp::new(shell_for_window, shell_rx, window, cx));
+                    cx.new(|cx| AraglyphApp::new(shell_for_window, shell_rx, window, cx));
                 cx.new(|cx| Root::new(app_view, window, cx))
             },
         );
@@ -103,7 +104,7 @@ fn main() {
                 // Exercise all six settings pages on the real Direct3D 11 / GPUI renderer.
                 for page in Page::ALL {
                     let _ = handle.update(cx, |root, _window, cx| {
-                        if let Ok(view) = root.view().clone().downcast::<SevenArfApp>() {
+                        if let Ok(view) = root.view().clone().downcast::<AraglyphApp>() {
                             view.update(cx, |this, cx| this.set_page(page, cx));
                         }
                     });

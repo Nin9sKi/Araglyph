@@ -1,16 +1,25 @@
-//! Main GPUI application view for 7arf Settings.
+//! Main GPUI application view for Araglyph Settings.
 //! Implements the frameless Windows 11 Mica shell, collapsible/compact sidebar,
 //! all six settings pages, live previews, asynchronous engine & diagnostics workers,
-//! keyboard navigation (`Ctrl+1..6`, `Ctrl+R`, `Ctrl+S`, `Esc`), and native dialogs/toasts.
+//! manual GitHub Releases update checker, keyboard navigation (`Ctrl+1..6`, `Ctrl+R`,
+//! `Ctrl+S`, `Esc`), and native dialogs/toasts.
 
 use crate::{
-    app::{self, DiagnosticsReport},
+    app::{self, DiagnosticsReport, RELEASES_URL, UpdateResult},
     ui::{
         assets::AppIcon,
         components::*,
         shell::{ShellBridge, ShellEvent},
         theme::{ThemePreference, apply_windows_chrome, hsla, hsla_alpha, sync_gpui_theme, window_hwnd},
     },
+};
+use araglyph::{
+    config::{
+        arabic_punctuation, candidate_count, clear_paused_apps, list_paused_apps, number,
+        remove_app_pause, set, set_arabic_punctuation, set_candidate_count,
+    },
+    design::{self, Palette, metrics},
+    vocabulary as vocab,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -27,14 +36,6 @@ use gpui_component::{
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
     v_flex,
-};
-use sevenarf::{
-    config::{
-        arabic_punctuation, candidate_count, number, set, set_arabic_punctuation,
-        set_candidate_count,
-    },
-    design::{self, Palette, metrics},
-    vocabulary as vocab,
 };
 use std::{
     collections::VecDeque,
@@ -175,15 +176,15 @@ impl Page {
 pub const SHORTCUT_ROWS: [(&str, &str, &str, u32, bool); 6] = [
     (
         "SwitchKey",
-        "Switch English and 7arf",
-        "Toggle active foreground keyboard between English and 7arf",
+        "Switch English and Araglyph",
+        "Toggle active foreground keyboard between English and Araglyph",
         75,
         true,
     ),
     (
         "ToggleKey",
-        "Enable or disable 7arf",
-        "Add or remove 7arf from the Arabic (Egypt) input switcher",
+        "Enable or disable Araglyph",
+        "Add or remove Araglyph from the Arabic (Egypt) input switcher",
         69,
         true,
     ),
@@ -196,8 +197,8 @@ pub const SHORTCUT_ROWS: [(&str, &str, &str, u32, bool); 6] = [
     ),
     (
         "SettingsKey",
-        "Open 7arf settings",
-        "Bring the 7arf window to the foreground from anywhere",
+        "Open Araglyph settings",
+        "Bring the Araglyph window to the foreground from anywhere",
         83,
         true,
     ),
@@ -224,7 +225,7 @@ enum EngineHealth {
     Error(String),
 }
 
-pub struct SevenArfApp {
+pub struct AraglyphApp {
     page: Page,
     focus_handle: FocusHandle,
     shell: Arc<Mutex<ShellBridge>>,
@@ -241,6 +242,9 @@ pub struct SevenArfApp {
     diag_report: Option<DiagnosticsReport>,
     diag_loading: bool,
     repair_running: bool,
+    update_checking: bool,
+    update_result: Option<UpdateResult>,
+    paused_apps: Vec<String>,
 
     // Interactive Quick Franco Tester (General page)
     test_input: Entity<InputState>,
@@ -259,6 +263,7 @@ pub struct SevenArfApp {
     vocab_arabic_input: Entity<InputState>,
     vocab_dirty: bool,
     custom_word_count: usize,
+    shortcut_count: usize,
     learned_word_count: usize,
 
     // Interactive shortcut key-capture state
@@ -267,13 +272,13 @@ pub struct SevenArfApp {
     _subscriptions: Vec<Subscription>,
 }
 
-impl Focusable for SevenArfApp {
+impl Focusable for AraglyphApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl SevenArfApp {
+impl AraglyphApp {
     pub fn new(
         shell: Arc<Mutex<ShellBridge>>,
         shell_rx: mpsc::Receiver<ShellEvent>,
@@ -318,15 +323,16 @@ impl SevenArfApp {
             InputState::new(window, cx).placeholder("Try typing Franco (e.g. ezayak, 7abibi, shokran)...")
         });
 
-        let (initial_vocab_text, custom_word_count, learned_word_count) = Self::read_vocab_summary();
+        let (initial_vocab_text, custom_word_count, shortcut_count, learned_word_count) =
+            Self::read_vocab_summary();
         let vocab_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(12)
                 .placeholder("One entry per line, for example:\n7abibi = حبيبي\nshokran = شكرا")
                 .default_value(initial_vocab_text)
         });
-        let vocab_franco_input = cx.new(|cx| InputState::new(window, cx).placeholder("Franco (e.g. 7abibi)"));
-        let vocab_arabic_input = cx.new(|cx| InputState::new(window, cx).placeholder("Arabic (e.g. حبيبي)"));
+        let vocab_franco_input = cx.new(|cx| InputState::new(window, cx).placeholder("Franco or /shortcut"));
+        let vocab_arabic_input = cx.new(|cx| InputState::new(window, cx).placeholder("Word or phrase"));
 
         let mut subscriptions = Vec::new();
 
@@ -406,12 +412,11 @@ impl SevenArfApp {
             }
         }));
 
-        // Live Franco quick-tester subscription (background STA COM query, zero logging)
+        // Live Franco quick-tester subscription (supports single words and multi-word sentence context)
         subscriptions.push(cx.subscribe(&test_input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let raw = state.read(cx).value().to_string();
-                let token = raw.split_whitespace().last().unwrap_or("").trim().to_owned();
-                this.query_test_token(token, cx);
+                this.query_test_phrase(raw, cx);
             }
         }));
 
@@ -430,6 +435,9 @@ impl SevenArfApp {
             diag_report: None,
             diag_loading: false,
             repair_running: false,
+            update_checking: false,
+            update_result: None,
+            paused_apps: list_paused_apps(),
             test_input,
             test_results: Vec::new(),
             test_busy: false,
@@ -442,6 +450,7 @@ impl SevenArfApp {
             vocab_arabic_input,
             vocab_dirty: false,
             custom_word_count,
+            shortcut_count,
             learned_word_count,
             capturing_shortcut: None,
             _subscriptions: subscriptions,
@@ -458,6 +467,9 @@ impl SevenArfApp {
         if self.page != page {
             self.page = page;
             self.capturing_shortcut = None;
+            if page == Page::Typing {
+                self.paused_apps = list_paused_apps();
+            }
             if page == Page::Diagnostics && self.diag_report.is_none() {
                 self.refresh_diagnostics_async(cx);
             }
@@ -465,29 +477,34 @@ impl SevenArfApp {
         }
     }
 
-    fn read_vocab_summary() -> (String, usize, usize) {
+    fn read_vocab_summary() -> (String, usize, usize, usize) {
         match vocab::read() {
             Ok(words) => {
                 let mut custom = 0usize;
+                let mut shortcuts = 0usize;
                 let mut learned = 0usize;
                 let mut text = String::new();
                 for ((kind, key), val) in &words {
                     if *kind == 'D' {
                         custom += 1;
                         text.push_str(&format!("{key} = {val}\n"));
+                    } else if *kind == 'S' {
+                        shortcuts += 1;
+                        text.push_str(&format!("/{key} = {val}\n"));
                     } else if *kind == 'L' {
                         learned += 1;
                     }
                 }
-                (text, custom, learned)
+                (text, custom, shortcuts, learned)
             }
-            Err(_) => (String::new(), 0, 0),
+            Err(_) => (String::new(), 0, 0, 0),
         }
     }
 
     fn reload_vocab_into_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, custom, learned) = Self::read_vocab_summary();
+        let (text, custom, shortcuts, learned) = Self::read_vocab_summary();
         self.custom_word_count = custom;
+        self.shortcut_count = shortcuts;
         self.learned_word_count = learned;
         self.vocab_dirty = false;
         self.vocab_editor.update(cx, |state, cx| {
@@ -521,6 +538,7 @@ impl SevenArfApp {
         self.tsf_enabled = app::enabled().ok();
         self.tsf_preferred = app::is_preferred_arabic();
         self.autostart_on = app::autostart();
+        self.paused_apps = list_paused_apps();
     }
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -544,7 +562,7 @@ impl SevenArfApp {
         // OS shell event actually occurs — 0 wakeups/sec and ~0% idle CPU.
         let (async_tx, async_rx) = smol_bridge_channel();
         std::thread::Builder::new()
-            .name("7arf Event Bridge".into())
+            .name("Araglyph Event Bridge".into())
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
                     let is_quit = matches!(ev, ShellEvent::QuitApp);
@@ -586,7 +604,7 @@ impl SevenArfApp {
                         }
                         ShellEvent::ActionError(msg) => {
                             window.push_notification(
-                                Notification::error(msg).title("7arf"),
+                                Notification::error(msg).title("Araglyph"),
                                 cx,
                             );
                         }
@@ -621,7 +639,7 @@ impl SevenArfApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    sevenarf::Engine::connect().and_then(|e| e.query("ezayak"))
+                    araglyph::Engine::connect().and_then(|e| e.query("ezayak"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -630,6 +648,27 @@ impl SevenArfApp {
                     Ok(_) => EngineHealth::Error("Engine returned no candidates".into()),
                     Err(e) => EngineHealth::Error(format!("Engine error 0x{:08X}", e.code().0 as u32)),
                 };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_updates_async(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { app::check_github_release() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_checking = false;
+                this.update_result = Some(res);
                 cx.notify();
             });
         })
@@ -661,24 +700,58 @@ impl SevenArfApp {
         .detach();
     }
 
-    fn query_test_token(&mut self, token: String, cx: &mut Context<Self>) {
+    fn query_test_phrase(&mut self, raw: String, cx: &mut Context<Self>) {
         self.test_seq = self.test_seq.wrapping_add(1);
         let seq = self.test_seq;
+        let words: Vec<String> = raw
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let Some(token) = words.last().cloned() else {
+            self.test_results.clear();
+            self.test_busy = false;
+            cx.notify();
+            return;
+        };
         if token.is_empty() || !token.is_ascii() || token.len() > 64 {
             self.test_results.clear();
             self.test_busy = false;
             cx.notify();
             return;
         }
+        let preceding = words[..words.len().saturating_sub(1)].to_vec();
         self.test_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let engine = sevenarf::Engine::connect()?;
-                    let opts = engine.query(&token)?;
-                    Ok::<Vec<String>, windows::core::Error>(vocab::personalize(&token, opts))
+                    let engine = araglyph::Engine::connect()?;
+                    let mut history_words: Vec<String> = Vec::new();
+                    for prev_tok in preceding {
+                        if prev_tok.is_ascii() && prev_tok.len() <= 64 {
+                            let hist = if history_words.is_empty() {
+                                None
+                            } else {
+                                Some(history_words.join(" "))
+                            };
+                            if let Ok(list) = engine.suggest(&prev_tok, hist.as_deref(), 1)
+                                && let Some(top) = list.first()
+                            {
+                                history_words.extend(top.split_whitespace().map(str::to_owned));
+                                if history_words.len() > 3 {
+                                    let drop_n = history_words.len() - 3;
+                                    history_words.drain(..drop_n);
+                                }
+                            }
+                        }
+                    }
+                    let hist = if history_words.is_empty() {
+                        None
+                    } else {
+                        Some(history_words.join(" "))
+                    };
+                    engine.suggest(&token, hist.as_deref(), 6)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -712,7 +785,7 @@ impl SevenArfApp {
                 );
                 return;
             };
-            lines.push_str(&format!("D\t{}\t{}\n", key.trim(), value.trim()));
+            lines.push_str(&vocab::editor_entry(key.trim(), value.trim()));
         }
 
         let result = (|| {
@@ -728,8 +801,8 @@ impl SevenArfApp {
                 self.reload_vocab_into_editor(window, cx);
                 window.push_notification(
                     Notification::success(format!(
-                        "Saved {} custom vocabulary entries.",
-                        self.custom_word_count
+                        "Saved {} custom words and {} personal shortcuts.",
+                        self.custom_word_count, self.shortcut_count
                     ))
                     .title("Vocabulary Saved"),
                     cx,
@@ -755,7 +828,7 @@ impl SevenArfApp {
             );
             return;
         }
-        let candidate_line = format!("D\t{franco}\t{arabic}\n");
+        let candidate_line = vocab::editor_entry(&franco, &arabic);
         if let Err(e) = vocab::parse_words(&candidate_line) {
             window.push_notification(
                 Notification::error(e.message()).title("Invalid Entry"),
@@ -792,7 +865,7 @@ impl SevenArfApp {
             if other != key_name && number(other, def) == letter_vk {
                 window.push_notification(
                     Notification::warning(format!(
-                        "Ctrl + Alt + {} is already assigned to another 7arf shortcut.",
+                        "Ctrl + Alt + {} is already assigned to another Araglyph shortcut.",
                         letter_vk as u8 as char
                     ))
                     .title("Duplicate Shortcut"),
@@ -885,7 +958,7 @@ impl SevenArfApp {
         let desc = if words {
             format!("Replace your current custom and learned vocabulary with \"{file_label}\"?")
         } else {
-            format!("Replace all 7arf preferences and vocabulary from backup \"{file_label}\"?")
+            format!("Replace core preferences and vocabulary from backup \"{file_label}\"?")
         };
 
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -938,6 +1011,47 @@ impl SevenArfApp {
         });
     }
 
+    fn confirm_restore_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let ent = entity.clone();
+            dialog
+                .title("Restore local backup?")
+                .description("This safely restores your previous local snapshot of words, shortcuts, learned choices, and preferences. Export your current setup first if you want to keep both.")
+                .ok_text("Restore")
+                .show_cancel(true)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    match vocab::restore_previous() {
+                        Ok(()) => {
+                            if let Some(view) = ent.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.apply_theme(window, cx);
+                                    this.sync_sliders_from_config(window, cx);
+                                    this.reload_vocab_into_editor(window, cx);
+                                    this.sync_hotkeys();
+                                    this.sync_badge();
+                                    this.refresh_live_flags();
+                                    cx.notify();
+                                });
+                            }
+                            window.push_notification(
+                                Notification::success("Previous local backup restored.").title("Restore Complete"),
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            window.push_notification(
+                                Notification::error("No valid local backup could be read or restored.").title("Restore Failed"),
+                                cx,
+                            );
+                        }
+                    }
+                    true
+                })
+        });
+    }
+
     fn confirm_clear_learned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entity = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -945,7 +1059,7 @@ impl SevenArfApp {
             dialog
                 .title("Clear Learned Choices")
                 .description(
-                    "Remove all choices learned from candidate selections? Your manual custom vocabulary entries will stay intact.",
+                    "Clear learned choices from your active vocabulary? Custom entries stay intact. A local backup may retain older choices.",
                 )
                 .ok_text("Clear Learned")
                 .ok_variant(ButtonVariant::Danger)
@@ -1000,7 +1114,7 @@ impl SevenArfApp {
             "Both 32-bit and 64-bit COM registrations are intact. Verify activation and the installed engine for both architectures without making system changes?".to_owned()
         } else {
             format!(
-                "Restore missing 7arf COM registration for {plan:?}-bit applications and verify activation? Windows will request administrator permission."
+                "Restore missing Araglyph COM registration for {plan:?}-bit applications and verify activation? Windows will request administrator permission."
             )
         };
 
@@ -1012,7 +1126,7 @@ impl SevenArfApp {
             let ent = entity.clone();
             let plan_run = plan_arc.clone();
             dialog
-                .title("Repair & Verify 7arf")
+                .title("Repair & Verify Araglyph")
                 .description(question.clone())
                 .ok_text(if plan_run.is_empty() {
                     "Run Probes"
@@ -1113,7 +1227,7 @@ impl SevenArfApp {
     }
 
     fn render_title_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_7arf = self.active_label == "7ARF";
+        let is_araglyph = self.active_label == "ARAG";
         let theme_icon = match ThemePreference::current() {
             ThemePreference::System => AppIcon::Monitor,
             ThemePreference::Light => AppIcon::Sun,
@@ -1144,12 +1258,12 @@ impl SevenArfApp {
                         h_flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(brand_wordmark(15., p))
+                            .child(brand_wordmark(24., p))
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(hsla(p.text_subtle))
-                                    .child("·  Franco-Arabic Input"),
+                                    .child("·  One language. Two scripts."),
                             ),
                     )
                     .child(
@@ -1173,7 +1287,7 @@ impl SevenArfApp {
                                     }))
                                     .child(status_pill(
                                         self.active_label.clone(),
-                                        if is_7arf { Tone::Accent } else { Tone::Neutral },
+                                        if is_araglyph { Tone::Accent } else { Tone::Neutral },
                                         None,
                                         p,
                                     )),
@@ -1293,12 +1407,12 @@ impl SevenArfApp {
                         v_flex()
                             .px(px(8.))
                             .gap(px(4.))
-                            .child(brand_wordmark(22., p))
+                            .child(brand_wordmark(38., p))
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(hsla(p.text_muted))
-                                    .child("Type Franco. Write Arabic."),
+                                    .child("One language. Two scripts."),
                             ),
                     )
                     .child(nav_list),
@@ -1317,7 +1431,7 @@ impl SevenArfApp {
                             .justify_between()
                             .text_size(px(11.))
                             .text_color(hsla(p.text_subtle))
-                            .child("v0.2.0 · GPUI")
+                            .child("v0.3.0 · GPUI")
                             .child("Ctrl+1–6"),
                     ),
             )
@@ -1484,11 +1598,11 @@ impl SevenArfApp {
                             .child(setting_row(
                                 "row-tsf-enabled",
                                 AppIcon::Languages,
-                                "7arf in Arabic (Egypt)",
+                                "Araglyph in Arabic (Egypt)",
                                 if tsf_available {
-                                    "Register 7arf in the Windows language switcher under Arabic (Egypt)"
+                                    "Register Araglyph in the Windows language switcher under Arabic (Egypt)"
                                 } else {
-                                    "Profile not registered yet — install 7arf or check Diagnostics"
+                                    "Profile not registered yet — install Araglyph or check Diagnostics"
                                 },
                                 Switch::new("sw-tsf-enabled")
                                     .checked(tsf_on)
@@ -1499,9 +1613,9 @@ impl SevenArfApp {
                                                 this.refresh_live_flags();
                                                 window.push_notification(
                                                     Notification::success(if *checked {
-                                                        "7arf enabled under Arabic (Egypt)."
+                                                        "Araglyph enabled under Arabic (Egypt)."
                                                     } else {
-                                                        "7arf disabled in switcher. Arabic 101 remains intact."
+                                                        "Araglyph disabled in switcher. Arabic 101 remains intact."
                                                     }),
                                                     cx,
                                                 );
@@ -1524,9 +1638,9 @@ impl SevenArfApp {
                                 AppIcon::Star,
                                 "Preferred Arabic profile",
                                 if self.tsf_preferred {
-                                    "7arf is currently the default keyboard when switching to Arabic (Egypt)"
+                                    "Araglyph is currently the default keyboard when switching to Arabic (Egypt)"
                                 } else {
-                                    "Make 7arf the default profile for Arabic (Egypt) while keeping Arabic 101"
+                                    "Make Araglyph the default profile for Arabic (Egypt) while keeping Arabic 101"
                                 },
                                 h_flex()
                                     .items_center()
@@ -1538,7 +1652,7 @@ impl SevenArfApp {
                                         Button::new("btn-prefer")
                                             .small()
                                             .primary()
-                                            .label("Use 7arf")
+                                            .label("Use Araglyph")
                                             .disabled(!tsf_on)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 match app::prefer() {
@@ -1546,7 +1660,7 @@ impl SevenArfApp {
                                                         this.refresh_live_flags();
                                                         window.push_notification(
                                                             Notification::success(
-                                                                "7arf is now your preferred Arabic (Egypt) keyboard.",
+                                                                "Araglyph is now your preferred Arabic (Egypt) keyboard.",
                                                             ),
                                                             cx,
                                                         );
@@ -1679,7 +1793,7 @@ impl SevenArfApp {
                                 "row-backup-save",
                                 AppIcon::Download,
                                 "Export portable backup",
-                                "Save all preferences, shortcuts, and personal vocabulary to a .7arf file",
+                                "Save preferences, feature toggles, shortcuts and vocabulary to an .araglyph file",
                                 Button::new("btn-backup-save")
                                     .small()
                                     .icon(AppIcon::Save)
@@ -1694,7 +1808,7 @@ impl SevenArfApp {
                                 "row-backup-restore",
                                 AppIcon::Upload,
                                 "Restore preferences and words",
-                                "Atomically restore from a .7arf backup file with full schema validation",
+                                "Atomically restore from an .araglyph or legacy .7arf backup file with full validation",
                                 Button::new("btn-backup-restore")
                                     .small()
                                     .icon(AppIcon::FolderOpen)
@@ -1727,18 +1841,18 @@ impl SevenArfApp {
                                                 h_flex()
                                                     .items_center()
                                                     .gap(px(8.))
-                                                    .child(brand_wordmark(16., p))
-                                                    .child(kbd_cap("v0.2.0", true, p)),
+                                                    .child(brand_wordmark(26., p))
+                                                    .child(kbd_cap("v0.3.0", true, p)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(hsla(p.text_muted))
-                                                    .child("Free, source-available, non-commercial Franco-Arabic input method."),
+                                                    .child("Native Franco Arabic transliteration for Windows. One language. Two scripts."),
                                             ),
                                     )
                                     .child(status_pill(
-                                        "7arf-NC 1.0",
+                                        "Araglyph-NC 1.0",
                                         Tone::Neutral,
                                         Some(AppIcon::Shield),
                                         p,
@@ -1762,7 +1876,7 @@ impl SevenArfApp {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(hsla(p.text_muted))
-                                            .child("Licensed under the 7arf Non-Commercial License v1.0 · https://github.com/Nin9sKi"),
+                                            .child("Licensed under the Araglyph Non-Commercial License v1.0 · https://github.com/Nin9sKi/Araglyph"),
                                     )
                                     .child(
                                         div()
@@ -1786,6 +1900,96 @@ impl SevenArfApp {
         let personal_on = number("Personal", 0) != 0;
         let learn_on = number("Learn", 0) != 0;
 
+        let mut assistance = card_group(p);
+        for (idx, &(key, title, description)) in araglyph::config::FEATURES.iter().enumerate() {
+            if idx > 0 {
+                assistance = assistance.child(row_divider(p));
+            }
+            assistance = assistance.child(setting_row(
+                ("typing-feature", idx),
+                match key {
+                    "AutoBackup" => AppIcon::Save,
+                    "Phrases" => AppIcon::BookOpen,
+                    "PerApp" => AppIcon::Keyboard,
+                    "Horizontal" => AppIcon::Layers,
+                    "EnglishWords" => AppIcon::Languages,
+                    _ => AppIcon::Sparkles,
+                },
+                title,
+                description,
+                Switch::new(("typing-toggle", idx))
+                    .checked(araglyph::config::enabled(key))
+                    .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                        if let Err(err) = set(key, u32::from(*checked)) {
+                            window.push_notification(Notification::error(err.message()).title("Could not save option"), cx);
+                        } else if key == "PerApp" {
+                            this.paused_apps = list_paused_apps();
+                        }
+                        cx.notify();
+                    })),
+                p,
+            ));
+        }
+        if !self.paused_apps.is_empty() {
+            let mut pills = h_flex().flex_wrap().gap(px(6.));
+            for (idx, exe) in self.paused_apps.iter().enumerate() {
+                let exe_name = exe.clone();
+                pills = pills.child(
+                    Button::new(("resume-app", idx))
+                        .xsmall()
+                        .label(format!("{exe}  ×"))
+                        .tooltip("Click to resume Araglyph in this app")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Err(err) = remove_app_pause(&exe_name) {
+                                window.push_notification(Notification::error(err.message()), cx);
+                            } else {
+                                this.paused_apps = list_paused_apps();
+                                window.push_notification(
+                                    Notification::info(format!("Resumed Araglyph for {exe_name}.")),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            assistance = assistance.child(row_divider(p)).child(
+                v_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text_muted))
+                                    .child("Saved per-app pauses (click an app to resume)"),
+                            )
+                            .child(
+                                Button::new("btn-clear-paused-apps")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Resume all")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let _ = clear_paused_apps();
+                                        this.paused_apps = list_paused_apps();
+                                        window.push_notification(
+                                            Notification::info("Cleared all saved per-app pauses."),
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(pills),
+            );
+        }
         let mut count_picker = segmented_shell(p);
         for n in [3u32, 4, 5, 6, 8, 9] {
             count_picker = count_picker.child(segment_item(
@@ -1834,7 +2038,7 @@ impl SevenArfApp {
                                 "row-cand-count",
                                 AppIcon::Layers,
                                 "Suggestion count",
-                                "Number of Arabic suggestions shown above the pinned English row",
+                                "Total choices available before the original spelling",
                                 count_picker,
                                 p,
                             ))
@@ -1884,6 +2088,7 @@ impl SevenArfApp {
                             )),
                     ),
             )
+            .child(v_flex().child(section_label("OPTIONAL TYPING FEATURES", p)).child(assistance))
             .child(
                 v_flex()
                     .child(section_label("SMART PROTECTION & PERSONALIZATION", p))
@@ -1969,6 +2174,10 @@ impl SevenArfApp {
     }
 
     fn render_vocabulary_page(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let backup_ready = vocab::has_local_backup();
+        let backup_desc = vocab::local_backup_summary().unwrap_or_else(|| {
+            "Enable Automatic local backup on the Typing page to keep a recovery copy before changes.".into()
+        });
         v_flex()
             .w_full()
             .gap(px(14.))
@@ -1984,9 +2193,15 @@ impl SevenArfApp {
                             .items_center()
                             .gap(px(6.))
                             .child(status_pill(
-                                format!("{} custom", self.custom_word_count),
+                                format!("{} words", self.custom_word_count),
                                 Tone::Accent,
                                 Some(AppIcon::BookOpen),
+                                p,
+                            ))
+                            .child(status_pill(
+                                format!("{} shortcuts", self.shortcut_count),
+                                Tone::Neutral,
+                                None,
                                 p,
                             ))
                             .child(status_pill(
@@ -2045,6 +2260,20 @@ impl SevenArfApp {
                             ),
                     ),
             )
+            .child(card_group(p).child(setting_row(
+                "restore-previous",
+                AppIcon::Save,
+                "Automatic local backup",
+                backup_desc,
+                Button::new("restore-local")
+                    .small()
+                    .label("Restore previous")
+                    .disabled(self.vocab_dirty || !backup_ready)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_restore_previous(window, cx);
+                    })),
+                p,
+            )))
             // Quick-add bar
             .child(
                 card_group(p).child(
@@ -2078,7 +2307,7 @@ impl SevenArfApp {
             .child(
                 v_flex()
                     .w_full()
-                    .child(section_label("DICTIONARY ENTRIES (FRANCO = ARABIC)", p))
+                    .child(section_label("VOCABULARY AND SHORTCUTS   ·   7abibi = حبيبي   ·   /brb = راجع حالاً", p))
                     .child(
                         div()
                             .w_full()
@@ -2099,7 +2328,7 @@ impl SevenArfApp {
                             .pt(px(6.))
                             .text_size(px(11.5))
                             .text_color(hsla(p.text_subtle))
-                            .child("Stored privately in %LOCALAPPDATA%\\7arf\\vocabulary.tsv · Press Ctrl + S to save."),
+                            .child("Stored privately in %LOCALAPPDATA%\\Araglyph\\vocabulary.tsv · Press Ctrl + S to save."),
                     ),
             )
     }
@@ -2179,7 +2408,7 @@ impl SevenArfApp {
             .gap(px(16.))
             .child(
                 v_flex()
-                    .child(section_label("GLOBAL APP SHORTCUTS (WHILE 7ARF RUNS)", p))
+                    .child(section_label("GLOBAL APP SHORTCUTS (WHILE ARAGLYPH RUNS)", p))
                     .child(render_group(true, cx)),
             )
             .child(
@@ -2202,7 +2431,7 @@ impl SevenArfApp {
                         div()
                             .text_size(px(12.))
                             .text_color(hsla(p.text_muted))
-                            .child("Click Rebind and press any letter A–Z (or Esc to cancel). Windows handles Alt + Shift and Win + Space natively."),
+                            .child("Click Rebind and press any letter A–Z (or Esc to cancel). Press Ctrl + Alt + F10 in any app to pause/resume per-app typing. Windows handles Alt + Shift and Win + Space natively."),
                     ),
             )
     }
@@ -2233,7 +2462,7 @@ impl SevenArfApp {
                                 "row-ind-on",
                                 AppIcon::Eye,
                                 "Show floating indicator",
-                                "Display a focus-preserving language pill showing ENG / 7ARF / ARA",
+                                "Display a focus-preserving language pill showing ENG / ARAG / ARA",
                                 Switch::new("sw-ind-on")
                                     .checked(ind_on)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -2386,9 +2615,80 @@ impl SevenArfApp {
             );
         }
 
+        let (update_desc, update_pill, release_open_url) = if self.update_checking {
+            (
+                "Checking GitHub Releases manually...".to_owned(),
+                Some(("Checking...", Tone::Accent)),
+                RELEASES_URL.to_owned(),
+            )
+        } else {
+            match &self.update_result {
+                None => (
+                    "Manually check GitHub Releases for a newer version. Typing stays 100% offline with zero background requests.".to_owned(),
+                    None,
+                    RELEASES_URL.to_owned(),
+                ),
+                Some(UpdateResult::UpToDate { latest }) => (
+                    format!("You are running the latest published release ({latest})."),
+                    Some(("Up to date", Tone::Success)),
+                    RELEASES_URL.to_owned(),
+                ),
+                Some(UpdateResult::Available { latest, url }) => (
+                    format!("Version {latest} is available on GitHub Releases. Click Open Releases to download manually."),
+                    Some(("Update available", Tone::Accent)),
+                    url.clone(),
+                ),
+                Some(UpdateResult::NotPublished) => (
+                    format!(
+                        "No GitHub release is published yet for this repository (installed: v{}).",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    Some(("No release yet", Tone::Neutral)),
+                    RELEASES_URL.to_owned(),
+                ),
+                Some(UpdateResult::Error(msg)) => (
+                    format!("{msg} Typing remains completely offline."),
+                    Some(("Check failed", Tone::Warning)),
+                    RELEASES_URL.to_owned(),
+                ),
+            }
+        };
+
         v_flex()
             .w_full()
             .gap(px(14.))
+            .child(card_group(p).child(setting_row(
+                "check-updates",
+                AppIcon::Download,
+                concat!("Installed version v", env!("CARGO_PKG_VERSION")),
+                update_desc,
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(update_pill, |el, (label, tone)| {
+                        el.child(status_pill(label, tone, None, p))
+                    })
+                    .child(
+                        Button::new("btn-check-updates")
+                            .small()
+                            .primary()
+                            .label("Check for updates")
+                            .loading(self.update_checking)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_updates_async(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-release")
+                            .small()
+                            .ghost()
+                            .label("Open Releases")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.open_url(&release_open_url);
+                            })),
+                    ),
+                p,
+            )))
             // Actions bar
             .child(
                 h_flex()
@@ -2451,7 +2751,7 @@ impl SevenArfApp {
                                     .small()
                                     .primary()
                                     .icon(AppIcon::Wrench)
-                                    .label("Repair 7arf")
+                                    .label("Repair Araglyph")
                                     .loading(self.repair_running)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_repair(window, cx);
@@ -2486,7 +2786,7 @@ impl SevenArfApp {
     }
 }
 
-impl Render for SevenArfApp {
+impl Render for AraglyphApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = design::palette(self.is_dark);
         let canvas_alpha = if self.mica_enabled {

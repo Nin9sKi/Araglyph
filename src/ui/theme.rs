@@ -1,13 +1,13 @@
-//! Bridges 7arf's centralized design system (`sevenarf::design`) with
+//! Bridges Araglyph's centralized design system (`araglyph::design`) with
 //! GPUI / GPUI Component theming and native Windows 11 DWM window chrome.
 
-use gpui::{App, Hsla, Rgba, Window, WindowAppearance, WindowBackgroundAppearance, px, rgb, rgba};
-use gpui_component::{Theme, ThemeMode};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sevenarf::{
+use araglyph::{
     config,
     design::{self, Palette, Rgb, metrics},
 };
+use gpui::{App, Hsla, Rgba, Window, WindowAppearance, WindowBackgroundAppearance, px, rgb, rgba};
+use gpui_component::{Theme, ThemeMode};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -107,7 +107,7 @@ pub fn apply_windows_chrome(window: &mut Window, dark: bool, mica: bool) {
     }
 }
 
-/// Synchronize `gpui-component`'s global `Theme` with `sevenarf::design::palette(dark)`.
+/// Synchronize `gpui-component`'s global `Theme` with `araglyph::design::palette(dark)`.
 pub fn sync_gpui_theme(dark: bool, mica: bool, cx: &mut App) {
     let p: Palette = design::palette(dark);
     let mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };

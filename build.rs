@@ -1,10 +1,10 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/7arf.ico");
+    println!("cargo:rerun-if-changed=assets/araglyph.ico");
     println!("cargo:rerun-if-changed=data/lexicon.tsv");
     println!("cargo:rerun-if-changed=data/bigrams.tsv");
-    println!("cargo:rerun-if-changed=src/bin/7arf.rs");
+    println!("cargo:rerun-if-changed=src/bin/araglyph.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     let is_x86 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86";
@@ -16,15 +16,15 @@ fn main() {
     };
 
     for (stem, description) in [
-        ("sevenarf.dll", "7arf Text Service"),
-        ("7arf-check.exe", "7arf Engine Verification"),
-        ("7arf.exe", "7arf Settings"),
-        ("profile-trial.exe", "7arf Profile Registration"),
-        ("registered-probe.exe", "7arf Activation Test"),
+        ("araglyph.dll", "Araglyph Text Service"),
+        ("araglyph-check.exe", "Araglyph Engine Verification"),
+        ("Araglyph.exe", "Araglyph — Native Franco Arabic Transliteration"),
+        ("araglyph-helper.exe", "Araglyph Setup Helper"),
+        ("araglyph-probe.exe", "Araglyph Activation Check"),
     ] {
         let dll = stem.ends_with(".dll");
-        if stem == "7arf.exe"
-            && (is_x86 || !gui_enabled || !std::path::Path::new("src/bin/7arf.rs").exists())
+        if stem == "Araglyph.exe"
+            && (is_x86 || !gui_enabled || !std::path::Path::new("src/bin/araglyph.rs").exists())
         {
             continue;
         }
@@ -33,19 +33,19 @@ fn main() {
         let obj = out.join(format!("{name}.o"));
         let path = std::env::current_dir()
             .unwrap()
-            .join("assets/7arf.ico")
+            .join("assets/araglyph.ico")
             .to_string_lossy()
             .replace('\\', "/");
         let kind = if dll { 2 } else { 1 };
-        // Note: GPUI embeds its own RT_MANIFEST (ID 24) for 7arf.exe via gpui/windows-manifest.
+        // Note: GPUI embeds its own RT_MANIFEST (ID 24) for Araglyph.exe via gpui/windows-manifest.
         fs::write(
             &script,
             format!(
                 r#"
 1 ICON "{path}"
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE {kind}
 BEGIN
@@ -55,9 +55,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "I.Y. (Nin9sKi)"
    VALUE "FileDescription", "{description}"
-   VALUE "ProductName", "7arf"
-   VALUE "FileVersion", "0.2.0.0"
-   VALUE "ProductVersion", "0.2.0"
+   VALUE "ProductName", "Araglyph"
+   VALUE "FileVersion", "0.3.0.0"
+   VALUE "ProductVersion", "0.3.0"
    VALUE "OriginalFilename", "{stem}"
    VALUE "LegalCopyright", "Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved."
   END

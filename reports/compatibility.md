@@ -1,14 +1,14 @@
-# Windows compatibility
+# Windows Compatibility
 
-7arf targets 64-bit Windows 10 and 11 with both 32-bit and 64-bit text services. The installer includes the language data and has no Microsoft Maren dependency.
+Araglyph targets 64-bit Windows 10 (1809 / build 17763+) and Windows 11 with both 32-bit and 64-bit native TSF text services (`araglyph32-030.dll` and `araglyph64-030.dll`). The installer bundles all dictionaries and context data locally with zero dependency on Microsoft Maren or pre-installed Arabic language packs.
 
 | Environment | Coverage |
 | --- | --- |
-| Windows 11 x64 | Local installation, both COM servers and Windows input profile checks |
-| Windows RichEdit | Automated edit sessions with the registered 32-bit and 64-bit services |
-| Discord and WhatsApp | Typing in Discord, suggestions in WhatsApp and Undo were confirmed working in a live Windows 11 test. Other app versions and fields may behave differently. |
-| Notepad, Windows Search, browsers and Office | Live application testing remains open. Text stores and caret reporting vary by application. |
-| Windows 10 and clean Windows installations without an Arabic layout | Designed to work without a separate Arabic keyboard. Clean-machine tests remain open. |
-| Multiple displays | Automated monitor layout tests. Physical display transitions remain open. |
+| Windows 11 x64 | Local clean install, 7arf → Araglyph migration, forced rollback recovery, same-version upgrade, repair diagnostics, uninstall, reinstall, both COM views, and Windows input profile verification (`Araglyph`). |
+| Windows RichEdit (32-bit & 64-bit) | Automated TSF edit sessions with the installed 32-bit and 64-bit services covering composition, Enter/Tab/Esc/Space consumption, Undo (`Ctrl+Z` and configured Undo shortcut), punctuation restoration, shortcut passthrough, disabled/masked password protection, and all eight optional typing features. |
+| Discord and WhatsApp | Live chat input, candidate menu placement, and Undo fixes verified on Windows 11 prior to the v0.3.0 rebrand; v0.3.0 preserves the exact compatibility paths and enables sentence-aware suggestions in hosted chat editors (`Field::NoLearning`). |
+| Notepad, browsers, Office, Windows Search | TSF Immersive/Systray categories and key-repeat guards are registered and verified in automated tests; physical keyboard typing across every third-party desktop app should be re-confirmed interactively as new app versions ship. |
+| Windows 10 & clean English-only systems | Designed to register only Araglyph's minimal `0x0C01` profile without requiring a Windows Arabic language pack or adding extra layouts; clean-VM validation on Windows 10 remains open. |
+| Multiple displays | Automated multi-monitor edge clamping and DPI scaling tests pass; physical monitor hot-plug transitions remain open. |
 
-See [test status](../TEST_STATUS.md) and the [user guide](../USER_GUIDE.md).
+See [TEST_STATUS.md](../TEST_STATUS.md) and the [User Guide](../USER_GUIDE.md).

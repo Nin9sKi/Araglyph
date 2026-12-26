@@ -1,10 +1,10 @@
-//! Verify the installed COM server, registration, TSF lifecycle and dictionary.
+//! Verify the installed COM server, registration, display name, TSF lifecycle and dictionary.
 //! No keyboard switching, text controls, foreground windows or user input.
 
 #![windows_subsystem = "windows"]
 
-use sevenarf::maintenance::{dll, missing, run_helper, step};
-use sevenarf::tsf::{LANG, PROFILE, SERVICE, verify_tip_headless};
+use araglyph::maintenance::{PROFILE_NAME, dll, missing, run_helper, step};
+use araglyph::tsf::{LANG, PROFILE, SERVICE, verify_tip_headless};
 use windows::{
     Win32::{
         Foundation::*,
@@ -50,17 +50,17 @@ fn run() -> Result<()> {
         }
         let expected = dll(usize::BITS)?;
         let tip: ITfTextInputProcessorEx = step(
-            "CoCreateInstance(7arf)",
+            "CoCreateInstance(Araglyph)",
             CoCreateInstance(&SERVICE, None, CLSCTX_INPROC_SERVER),
         )?;
         let module = step(
             "GetModuleHandleW(registered DLL)",
             GetModuleHandleW(&HSTRING::from(expected.as_os_str())),
         )?;
-        let entry = GetProcAddress(module, s!("SevenarfCheckEngine")).ok_or_else(|| {
+        let entry = GetProcAddress(module, s!("AraglyphCheckEngine")).ok_or_else(|| {
             Error::new(
                 HRESULT::from_win32(127),
-                "SevenarfCheckEngine export missing",
+                "AraglyphCheckEngine export missing",
             )
         })?;
         let check: unsafe extern "C" fn() -> HRESULT = std::mem::transmute(entry);
@@ -100,12 +100,23 @@ fn run() -> Result<()> {
         {
             return Err(Error::new(
                 HRESULT(0x8004a701u32 as i32),
-                "Registered TSF profile differs from 7arf",
+                "Registered TSF profile differs from Araglyph",
             ));
         }
         step("TSF categories", verify_categories())?;
         {
             let state: ITfInputProcessorProfiles = profiles.cast()?;
+            let desc = step(
+                "GetLanguageProfileDescription",
+                state.GetLanguageProfileDescription(&SERVICE, LANG, &PROFILE),
+            )?
+            .to_string();
+            if desc != PROFILE_NAME {
+                return Err(Error::new(
+                    HRESULT(0x8004a717u32 as i32),
+                    format!("Displayed profile name '{desc}' does not match '{PROFILE_NAME}'"),
+                ));
+            }
             if !step(
                 "IsEnabledLanguageProfile",
                 state.IsEnabledLanguageProfile(&SERVICE, LANG, &PROFILE),
@@ -114,7 +125,7 @@ fn run() -> Result<()> {
             {
                 return Err(Error::new(
                     HRESULT(0x8004a715u32 as i32),
-                    "7arf is disabled for this user",
+                    "Araglyph is disabled for this user",
                 ));
             }
         }
