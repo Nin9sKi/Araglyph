@@ -1,6 +1,6 @@
-#define Version "0.3.0"
-#define Dll64 "araglyph64-030.dll"
-#define Dll32 "araglyph32-030.dll"
+#define Version "0.4.2"
+#define Dll64 "araglyph64-042.dll"
+#define Dll32 "araglyph32-042.dll"
 #define B64 "..\target\x86_64-pc-windows-gnullvm\release\"
 #define B32 "..\target\i686-pc-windows-gnullvm\release\"
 #define Key "Software\Classes\CLSID\{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}"
@@ -326,6 +326,13 @@ begin
     Result := 'Please use the default Araglyph installation folder.'; Exit;
   end;
   AppExe := ExpandConstant('{app}\Araglyph.exe');
+  if FileExists(ExpandConstant('{app}\araglyph-helper.exe')) then begin
+    RunTool(ExpandConstant('{app}\araglyph-helper.exe'), 'ai-stop', True);
+    for WaitTry := 0 to 30 do begin
+      if not InUse(ExpandConstant('{app}\araglyph-helper.exe')) then Break;
+      Sleep(100);
+    end;
+  end;
   if FileExists(AppExe) then begin
     RunTool(AppExe, '--exit', True);
     for WaitTry := 0 to 30 do begin
@@ -547,6 +554,10 @@ var
   AppExe, UserDataDir, LegacyDataDir: String;
 begin
   if Step=usUninstall then begin
+    if FileExists(ExpandConstant('{app}\araglyph-helper.exe')) then begin
+      RunTool(ExpandConstant('{app}\araglyph-helper.exe'), 'ai-stop', False);
+      Sleep(150);
+    end;
     AppExe := ExpandConstant('{app}\Araglyph.exe');
     if FileExists(AppExe) then begin
       RunTool(AppExe,'--exit',False);

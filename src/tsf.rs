@@ -25,6 +25,18 @@ const UNDO_CTRLZ_KEY: GUID = GUID::from_u128(0x7c8a1f32_4b10_4e9d_92f1_0300a1a00
 /// Tracks active COM objects and server locks so `DllCanUnloadNow` returns `S_OK`
 /// as soon as Araglyph is deactivated, allowing clean DLL unloading without restarting Windows.
 static DLL_REFS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct InferenceGuard;
+impl InferenceGuard {
+    pub fn acquire() -> Self {
+        DLL_REFS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for InferenceGuard {
+    fn drop(&mut self) {
+        DLL_REFS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[implement(IClassFactory)]
 struct Factory;
@@ -342,8 +354,7 @@ impl Conversion {
     ) -> Result<RestoreOutcome> {
         unsafe {
             let same_context = ctx == &self.context
-                || (self.window.is_some()
-                    && crate::popup::editor_window(ctx) == self.window);
+                || (self.window.is_some() && crate::popup::editor_window(ctx) == self.window);
             if !same_context || !selection.IsEmpty(ec)?.as_bool() {
                 return Ok(RestoreOutcome::NotMatched(0x31));
             }
@@ -734,6 +745,13 @@ impl Service_Impl {
         self.state.word.take();
     }
 }
+fn swallow_post_commit_repeat(vk: usize) -> bool {
+    // Only swallow held repeats for commit/cancel/pick/toggle keys so holding
+    // Enter/Tab/Esc after a commit never submits a form or moves focus.
+    // Never swallow Backspace (8), Space (32), or typing keys.
+    matches!(vk, 9 | 13 | 27 | 112..=121)
+}
+
 impl ITfKeyEventSink_Impl for Service_Impl {
     fn OnSetFocus(&self, focus: BOOL) -> Result<()> {
         if !focus.as_bool() {
@@ -749,9 +767,17 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         };
         // Consume auto-repeat events for keys (like Enter/Tab/Esc) that just committed
         // or cancelled a composition, preventing leaked submissions while the key is held.
+        // Never swallow held Backspace repeats so holding Backspace continues deleting
+        // committed Arabic words smoothly after an active word finishes deleting.
         let is_repeat = (l.0 & (1 << 30)) != 0;
-        if is_repeat && self.state.word.borrow().is_none() && self.eaten.borrow().contains(&w.0) {
-            return Ok(true.into());
+        if self.state.word.borrow().is_none() {
+            if is_repeat
+                && swallow_post_commit_repeat(w.0)
+                && self.eaten.borrow().contains(&w.0)
+            {
+                return Ok(true.into());
+            }
+            self.eaten.borrow_mut().remove(&w.0);
         }
         self.state.pause_notice.take();
         let key = self.key(w.0);
@@ -789,8 +815,14 @@ impl ITfKeyEventSink_Impl for Service_Impl {
     }
     fn OnKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
         let is_repeat = (l.0 & (1 << 30)) != 0;
-        if is_repeat && self.state.word.borrow().is_none() && self.eaten.borrow().contains(&w.0) {
-            return Ok(true.into());
+        if self.state.word.borrow().is_none() {
+            if is_repeat
+                && swallow_post_commit_repeat(w.0)
+                && self.eaten.borrow().contains(&w.0)
+            {
+                return Ok(true.into());
+            }
+            self.eaten.borrow_mut().remove(&w.0);
         }
         let Some(key) = self.key(w.0) else {
             return Ok(false.into());
@@ -1159,7 +1191,7 @@ struct Edit {
     eaten: Rc<Cell<bool>>,
 }
 impl Edit_Impl {
-    fn popup(&self, ec: u32, text: &str) -> Result<Popup> {
+    fn popup(&self, ec: u32, text: &str, field: Field) -> Result<Popup> {
         let prev = self
             .state
             .prev_arabic
@@ -1175,7 +1207,7 @@ impl Edit_Impl {
         );
         let handle = Rc::downgrade(&self.state);
         let context = self.ctx.clone();
-        Ok(Popup::new(&self.ctx, ec, text, reply, move |idx| {
+        let popup = Popup::new(&self.ctx, ec, text, reply, move |idx| {
             if let Some(state) = handle.upgrade() {
                 if state.busy.replace(true) {
                     return;
@@ -1197,7 +1229,11 @@ impl Edit_Impl {
                 .and_then(|hr| hr.ok());
                 state.busy.set(false);
             }
-        }))
+        });
+        if field != Field::Protected && text.len() >= 3 && crate::config::enabled("AiSuggestions") {
+            popup.schedule_review(prev.unwrap_or_default());
+        }
+        Ok(popup)
     }
 }
 impl ITfEditSession_Impl for Edit_Impl {
@@ -1439,7 +1475,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                     return w.composition.EndComposition(ec);
                 }
                 caret(ctx, ec, range)?;
-                w.pending = self.popup(ec, &w.text)?;
+                w.pending = self.popup(ec, &w.text, field)?;
                 self.state.word.replace(Some(w));
             } else if let Key::Type(ch) = self.key {
                 let insert: ITfInsertAtSelection = ctx.cast()?;
@@ -1456,7 +1492,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 self.eaten.set(true);
                 caret(ctx, ec, range)?;
                 let text = ch.to_string();
-                let pending = self.popup(ec, &text)?;
+                let pending = self.popup(ec, &text, field)?;
                 self.state.word.replace(Some(Word {
                     ctx: ctx.clone(),
                     composition,
@@ -2340,19 +2376,11 @@ fn isolated_optional_features_richedit() {
         assert_eq!(crate::config::number("CandidateSize", 16), 16);
 
         // 2. Modify vocabulary, then verify automatic local backup restores the removed custom word.
-        crate::vocabulary::write(&crate::vocabulary::parse_words(
-            "S\tbrb\tراجع حالاً\n",
-        )?)?;
-        assert!(
-            !crate::vocabulary::read()?
-                .contains_key(&('D', "7abibi".to_owned()))
-        );
+        crate::vocabulary::write(&crate::vocabulary::parse_words("S\tbrb\tراجع حالاً\n")?)?;
+        assert!(!crate::vocabulary::read()?.contains_key(&('D', "7abibi".to_owned())));
         crate::vocabulary::restore_previous()?;
         assert_eq!(crate::config::number("CandidateSize", 16), 16);
-        assert!(
-            crate::vocabulary::read()?
-                .contains_key(&('D', "7abibi".to_owned()))
-        );
+        assert!(crate::vocabulary::read()?.contains_key(&('D', "7abibi".to_owned())));
 
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -2443,25 +2471,94 @@ fn isolated_optional_features_richedit() {
                 let mut text = [0u16; 128];
                 let cases: &[(&[usize], &str)] = &[
                     // Smart English detection preserves English while keeping Franco "we" -> "و"
-                    (&[b'M' as usize, b'E' as usize, b'E' as usize, b'T' as usize, b'I' as usize, b'N' as usize, b'G' as usize, 32], "meeting "),
+                    (
+                        &[
+                            b'M' as usize,
+                            b'E' as usize,
+                            b'E' as usize,
+                            b'T' as usize,
+                            b'I' as usize,
+                            b'N' as usize,
+                            b'G' as usize,
+                            32,
+                        ],
+                        "meeting ",
+                    ),
                     (&[b'W' as usize, b'E' as usize, 32], "و "),
                     // Automatic typo correction without corrupting valid morphological word
-                    (&[b'E' as usize, b'Z' as usize, b'Y' as usize, b'A' as usize, b'A' as usize, b'K' as usize, 32], "إزيك "),
-                    (&[b'W' as usize, b'E' as usize, b'L' as usize, b'K' as usize, b'E' as usize, b'T' as usize, b'A' as usize, b'B' as usize, 32], "والكتاب "),
+                    (
+                        &[
+                            b'E' as usize,
+                            b'Z' as usize,
+                            b'Y' as usize,
+                            b'A' as usize,
+                            b'A' as usize,
+                            b'K' as usize,
+                            32,
+                        ],
+                        "إزيك ",
+                    ),
+                    (
+                        &[
+                            b'W' as usize,
+                            b'E' as usize,
+                            b'L' as usize,
+                            b'K' as usize,
+                            b'E' as usize,
+                            b'T' as usize,
+                            b'A' as usize,
+                            b'B' as usize,
+                            32,
+                        ],
+                        "والكتاب ",
+                    ),
                     // Personal shortcut expansion
-                    (&[b'B' as usize, b'R' as usize, b'B' as usize, 32], "راجع حالاً "),
+                    (
+                        &[b'B' as usize, b'R' as usize, b'B' as usize, 32],
+                        "راجع حالاً ",
+                    ),
                     // Sentence-aware multi-word ranking (even in Field::NoLearning RichEdit!)
                     (
                         &[
-                            b'K' as usize, b'O' as usize, b'L' as usize, 32,
-                            b'S' as usize, b'A' as usize, b'N' as usize, b'A' as usize, 32,
-                            b'W' as usize, b'E' as usize, b'N' as usize, b'T' as usize, b'A' as usize, 32,
-                            b'T' as usize, b'A' as usize, b'Y' as usize, b'E' as usize, b'B' as usize, 32,
+                            b'K' as usize,
+                            b'O' as usize,
+                            b'L' as usize,
+                            32,
+                            b'S' as usize,
+                            b'A' as usize,
+                            b'N' as usize,
+                            b'A' as usize,
+                            32,
+                            b'W' as usize,
+                            b'E' as usize,
+                            b'N' as usize,
+                            b'T' as usize,
+                            b'A' as usize,
+                            32,
+                            b'T' as usize,
+                            b'A' as usize,
+                            b'Y' as usize,
+                            b'E' as usize,
+                            b'B' as usize,
+                            32,
                         ],
                         "كل سنة وأنت طيب ",
                     ),
                     // Emoji suggestion via Horizontal Right-arrow (VK 39) + Enter (VK 13)
-                    (&[b'M' as usize, b'A' as usize, b'B' as usize, b'R' as usize, b'O' as usize, b'O' as usize, b'K' as usize, 39, 13], "🎉"),
+                    (
+                        &[
+                            b'M' as usize,
+                            b'A' as usize,
+                            b'B' as usize,
+                            b'R' as usize,
+                            b'O' as usize,
+                            b'O' as usize,
+                            b'K' as usize,
+                            39,
+                            13,
+                        ],
+                        "🎉",
+                    ),
                 ];
                 for &(seq, expected) in cases {
                     SetWindowTextW(hwnd, w!(""))?;
@@ -2494,7 +2591,10 @@ fn isolated_optional_features_richedit() {
                         press(vk, false, false)?;
                     }
                     let n = GetWindowTextW(hwnd, &mut text);
-                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected_arabic);
+                    assert_eq!(
+                        String::from_utf16_lossy(&text[..n as usize]),
+                        expected_arabic
+                    );
 
                     // Simulate pressing Ctrl, then Alt (Left or Right), then Z
                     let mut keys = [0u8; 256];
@@ -2528,7 +2628,10 @@ fn isolated_optional_features_richedit() {
                     SetKeyboardState(&[0; 256])?;
                     pump(12);
                     let n = GetWindowTextW(hwnd, &mut text);
-                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), expected_franco);
+                    assert_eq!(
+                        String::from_utf16_lossy(&text[..n as usize]),
+                        expected_franco
+                    );
                 }
 
                 // Verify OnPreservedKey directly restores both UNDO_ALT_KEY (Ctrl+Alt+Z)
@@ -2555,6 +2658,45 @@ fn isolated_optional_features_richedit() {
                     // Second invocation after undo was consumed must pass through (false).
                     assert!(!sink.OnPreservedKey(&ctx, &guid)?.as_bool());
                 }
+
+                // Verify holding Backspace (auto-repeat bit 30 set) deletes through an open
+                // Franco composition and immediately passes subsequent repeats through so all
+                // preceding Arabic text can be deleted smoothly without lifting the key.
+                SetWindowTextW(hwnd, w!(""))?;
+                for &vk in &[
+                    b'E' as usize,
+                    b'Z' as usize,
+                    b'A' as usize,
+                    b'Y' as usize,
+                    b'A' as usize,
+                    b'K' as usize,
+                    32usize,
+                ] {
+                    press(vk, false, false)?;
+                }
+                // Start a second open composition ("ab") after committed Arabic "إزيك "
+                for &vk in &[b'A' as usize, b'B' as usize] {
+                    press(vk, false, false)?;
+                }
+                let repeat_lparam = LPARAM((1isize << 30) | 1);
+                // First Backspace deletes 'b' inside open composition (eaten)
+                assert!(sink.OnTestKeyDown(&ctx, WPARAM(8), LPARAM(1))?.as_bool());
+                assert!(sink.OnKeyDown(&ctx, WPARAM(8), LPARAM(1))?.as_bool());
+                // Held repeat deletes 'a', closing the empty composition (eaten)
+                assert!(sink.OnTestKeyDown(&ctx, WPARAM(8), repeat_lparam)?.as_bool());
+                assert!(sink.OnKeyDown(&ctx, WPARAM(8), repeat_lparam)?.as_bool());
+                // Subsequent held Backspace repeats MUST pass through (false) to delete Arabic text!
+                assert!(
+                    !sink.OnTestKeyDown(&ctx, WPARAM(8), repeat_lparam)?.as_bool(),
+                    "Held Backspace repeat was swallowed after composition emptied"
+                );
+                assert!(
+                    !sink.OnKeyDown(&ctx, WPARAM(8), repeat_lparam)?.as_bool(),
+                    "Held Backspace OnKeyDown was swallowed after composition emptied"
+                );
+                // KeyUp after pass-through repeats MUST also pass through cleanly
+                assert!(!sink.OnTestKeyUp(&ctx, WPARAM(8), LPARAM(1))?.as_bool());
+                assert!(!sink.OnKeyUp(&ctx, WPARAM(8), LPARAM(1))?.as_bool());
 
                 // Per-app pause/resume via Ctrl+Alt+F10 (VK 121)
                 press(121, true, false)?;

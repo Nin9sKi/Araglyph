@@ -1,6 +1,6 @@
 [package]
 name = "araglyph"
-version = "0.3.0"
+version = "0.4.2"
 edition = "2024"
 authors = ["I.Y. (Nin9sKi) <https://github.com/Nin9sKi>"]
 description = "Native Franco Arabic transliteration for Windows."
@@ -31,6 +31,8 @@ required-features = ["gui"]
 [features]
 default = []
 gui = [
+    "dep:sha2",
+    "dep:serde_json",
     "dep:gpui",
     "dep:gpui_platform",
     "dep:gpui-component",
@@ -51,6 +53,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+sha2 = { version = "0.11", optional = true }
+serde_json = { version = "1", optional = true }
 gpui = { version = "=0.3.0", default-features = false, optional = true }
 gpui_platform = { version = "=0.3.0", default-features = false, optional = true }
 gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-pre"], optional = true }

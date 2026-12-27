@@ -5,7 +5,22 @@ Araglyph itself is Copyright (c) 2026 I.Y. (Nin9sKi) and licensed under the
 
 Araglyph incorporates or links against the following independent third-party
 open-source projects. Each third-party component remains governed strictly by
-its own permissive license and copyright holders:
+its own license and copyright holders.
+
+## Shared Arabic frequency data
+The independent word-frequency table in `data/arabic-frequency.tsv`, also
+embedded in the offline engine, is adapted from Hermit Dave's
+[FrequencyWords Arabic 2018](https://github.com/hermitdave/FrequencyWords/blob/master/content/2018/ar/ar_full.txt),
+based on [OpenSubtitles 2018](https://opus.nlpl.eu/OpenSubtitles/corpus/version/OpenSubtitles).
+The table is distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The Araglyph non-commercial terms do not apply to this table. Changes include
+filtering to Arabic words of 3–18 letters with at least 30 occurrences,
+removing triple letter repeats, sorting by spelling and converting to TSV.
+
+## Optional Language Pack
+The pack uses Qwen3-4B Q4_K_M (Qwen Team, Apache 2.0) and llama.cpp b9000
+(ggml authors, MIT) with the LLVM OpenMP runtime (Apache 2.0 with LLVM
+exceptions). Their license texts accompany the separate pack.
 
 ## Direct Frameworks & Assets
 - **GPUI** (`gpui 0.3.0`, `gpui_platform 0.3.0`, `gpui_platform_windows 0.3.0`, `gpui_renderer_d3d11 0.3.0`)

@@ -39,15 +39,41 @@ Open **Araglyph → Typing → Optional Typing Features**. All eight features st
 | **Automatic local backup** | Automatically keeps a validated local recovery copy of your preferences, custom words, personal shortcuts, and learned choices before changes. Use **Vocabulary → Restore previous** to recover safely after confirmation. |
 | **Compact horizontal menu** | Displays up to three suggestions side by side with page indicators. Use **Left / Right** or **Up / Down** arrows to move across choices and pages. |
 
+## Live suggestions in 0.4.2
+
+The regular menu fills available slots with dictionary results, related Arabic words and lower-confidence phonetic alternatives, and supports definite-article Arabic spellings such as `alestina3y` → `الاصطناعي`, `alektesad` → `الاقتصاد`, and `elmo7adara` → `المحاضرة`. Short inputs may have fewer distinct choices than the limit. Stretched spellings such as `yastaaaaaaaaaaaaaa` include an expressive form, the plain word and a longer stretch. Repeated `ha`, `he`, `hi` or `h` can produce Arabic laughter.
+
+**Typing → AI suggestions** is off by default. With the optional Language Pack installed, turning it on starts a single local background worker (no internet, no open network ports) that keeps Qwen warm in memory and automatically unloads after 5 minutes of inactivity or as soon as you turn the switch off. Ordinary suggestions still appear immediately. After a short pause (~250 ms) on a word of at least three characters, the popup footer shows **AI…** while the local model scores the visible Arabic candidates in context (~0.3–0.6 seconds once warm), then updates to **AI**. Continue typing normally — typing, moving through suggestions, or hovering over a choice cancels the pending review.
+
+The model receives only the current Franco word, the Arabic candidates, and up to three recent Arabic words. Password, PIN, and private fields are always excluded. Personal overrides and explicitly pinned words take priority, while ambiguous words (`el3alam`, `elgama3a`, `el7al`) stay open for contextual AI ranking. Menus with emoji keep the emoji in place while ranking the Arabic choices. The desktop language tools remain separate.
+
+## Better suggestions in 0.4.0
+Install the keyboard update to get the new ranking and Arabic word-frequency table. No vocabulary import is needed. Importing a vocabulary file replaces your current personal words, shortcuts and learned choices. Use **Vocabulary → Add** for individual preferences, then turn on **Typing → Personal vocabulary**. Examples include `almamlokah = المملوكة` and `alsha5syah = الشخصيه`. Araglyph suggests both الوكلاء and وكلاء for `wokala2`.
+
+The engine can show fewer choices than the configured limit when it has a reliable match. A common spelling may have several readings. Context can help, and your personal vocabulary has priority. Enable **Learn explicit selections** along with **Personal vocabulary** to remember choices you make locally.
+
+## Settings in Arabic
+At the top of **General**, click **العربية** to switch to Arabic or **English** to switch back. Some technical reports, errors from Windows and licensing text remain in English. Reopen Settings to refresh input placeholders.
+
+لتغيير لغة الإعدادات، استخدم الزر أعلى صفحة «عام». لتفعيل مراجعة الاقتراحات بالنموذج المحلي، افتح «الكتابة» ثم «اقتراحات الذكاء الاصطناعي». التشكيل اختياري ولا يغيّر الكتابة العادية.
+
+## Language tools
+Open **Language tools** with **Ctrl + 7**. Type or paste text, choose an action, review the result and use **Copy result** to copy it. The tools only use the text you enter on this page. They do not alter text in other applications.
+
+- **Arabic to Franco** works with the base app. Known words use dictionary spellings. Unfamiliar words use a letter-by-letter approximation, so missing vowels may need editing.
+- The **optional Language Pack** adds offline Arabic ↔ English sentence translation, Arabic grammar correction, sentence completion and **Ask AI**. Keep the pack installer and both numbered .bin files together, then run `Araglyph-Language-Pack.exe` and reopen Settings. The pack uses about 2.5 GB of disk space plus working memory during use. It can be removed separately in Windows Settings.
+- **Show Tashkeel option** starts off. Enabling it reveals **Add Tashkeel** on this page only. Select the button to add vowel marks to up to 300 characters. The app rejects results that change underlying letters. Normal typing never calls the model.
+- Use short passages up to 2,048 UTF-8 bytes per request. Model output can be incomplete or incorrect. Check meaning, grammar and vowel marks before using the result.
+
 ## Checking for Updates
-Open **Diagnostics → Check for updates** to check GitHub Releases manually for a newer version. Typing, suggestions, learning, and language processing remain **100% offline** — Araglyph never checks for updates automatically in the background and never downloads or installs updates on its own.
+Open **Diagnostics → Check for updates**. Checks only run when requested. The optional **Install updates automatically** switch, off by default, lets that check download and launch a newer stable installer from an immutable GitHub release after verifying the file size and SHA-256 digest. Windows still asks for administrator approval. Save your vocabulary first. When automatic installation is unavailable, choose **Open Releases**. No typing data is sent. The separate Language Pack is not updated by this control.
 
 ## Controls & Shortcuts
 - **Ctrl + Alt + B** — English bypass for one word (press again to cancel).
 - **Ctrl + Z** — Immediately undo the last conversion while the caret is at the end of the converted word, restoring the original Franco text and punctuation. You can also use **Ctrl + Alt + U** (configurable in Shortcuts).
 - **Ctrl + Alt + F10** — Pause or resume Araglyph for the current app (when Per-app preferences is enabled).
 - While Araglyph runs: **Ctrl + Alt + S** opens settings, **Ctrl + Alt + I** toggles the floating indicator, **Ctrl + Alt + E** toggles Araglyph in the switcher, and **Ctrl + Alt + K** switches between English and Araglyph.
-- Inside Araglyph Settings: **Ctrl + 1** through **Ctrl + 6** switches pages, **Ctrl + R** refreshes diagnostics, and **Ctrl + S** saves vocabulary changes.
+- Inside Araglyph Settings, **Ctrl + 1** through **Ctrl + 7** switch pages, **Ctrl + R** refreshes diagnostics, and **Ctrl + S** saves vocabulary changes.
 - Portable backups (`.araglyph`) save all preferences, feature toggles, shortcuts, and vocabulary. Legacy `.7arf` backups can also be restored directly.
 
 ## Troubleshooting & Uninstalling
@@ -56,5 +82,6 @@ Open **Diagnostics → Check for updates** to check GitHub Releases manually for
 - Unsigned installers may show a Windows SmartScreen prompt until signed with a code-signing certificate. Always verify SHA-256 checksums before running downloaded installers.
 
 ## Copyright & License
-Copyright (c) 2026 I.Y. (Nin9sKi) — https://github.com/Nin9sKi/Araglyph. All rights reserved.  
+Copyright (c) 2026 I.Y. (Nin9sKi) — https://github.com/Nin9sKi/Araglyph. All rights reserved.
+
 Araglyph is free, source-available, non-commercial software licensed under the **Araglyph Non-Commercial License v1.0 (Araglyph-NC 1.0)** (see `LICENSE`). Third-party open-source components retain their own licenses (see `THIRD_PARTY_LICENSES.md`).

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.2 — Smarter Arabic Engine, Optional Offline AI Suggestions, Arabic UI & Language Tools
+
+### Transliteration Engine & Egyptian Chat
+- **Prefix-guided Arabic dictionary search:** Reworked ranking for unfamiliar and long words using an embedded 142,798-word Arabic frequency table (`data/arabic-frequency.tsv`) alongside the expanded built-in dictionary (1,979 entries, 6,342 spelling variants, 378 context pairs).
+- **Definite-article + vowel & compound-prefix accuracy:** Fixed words starting with `al`/`el`/`wel`/`bel`/`fel`/`lel` followed by a vowel or `2`, plus trailing `-aa` → `-اء` forms (e.g. `alestina3y` → `الاصطناعي`, `welestina3y` → `والاصطناعي`, `alektesad` → `الاقتصاد`, `elmo7adara` → `المحاضرة`, `elmowasafat` → `المواصفات`, `elmostawa` → `المستوى`, `alzakaa` → `الذكاء`, `almamlokah` → `المملوكة`, `wokala2` → `الوكلاء`, `alsha5syah` → `الشخصيه`).
+- **Expressive Egyptian chat typing & richer menus:** Restored full multi-choice suggestion menus without losing top-choice accuracy, and added expressive word stretches (`yastaaaaaaaaaaaaaa` → `ياسطىيييييي` alongside `ياسطى`) and Arabic laughter (`hahahahaha` → `ههههههههههههههه`, `hhhhhhhh` → `هههههههه`).
+
+### Optional Offline AI & Language Pack
+- **Separately installable Language Pack (completely optional, ~2.5 GB):** Powered locally by Qwen3-4B (Q4_K_M) via `llama.cpp` on CPU. Base Araglyph (~11 MB) works 100% offline without downloading it.
+- **Fast opt-in AI suggestions while typing:** Turn on **Typing → AI suggestions** (off by default) to use a warm local background helper over a local-only Windows named pipe (no internet, no open network ports, auto-unloads after 5 minutes idle or when disabled). Scores ambiguous words in sentence context (`كأس el3alam` → `العالم`, `طلب el3alam` → `العلم`, `أدرس في elgama3a` → `الجامعة`, `مش لاقي el7al` → `الحل`) in ~0.3–0.6 seconds once loaded, works in browsers and chat apps (strictly excluded from password/private fields), preserves emoji slots, shows a subtle **AI… / AI** badge in the candidate popup, and previews AI ranking in Settings.
+- **Language tools (`Ctrl + 7`):** Built-in **Arabic to Franco** works with zero extra downloads. With the optional Language Pack installed, also unlocks offline **Translate to English**, **Translate to Arabic**, **Correct Arabic**, **Finish sentence**, **Ask AI**, and an opt-in **Add Tashkeel** button (hidden by default; normal typing is unchanged).
+
+### Desktop App, Typing Reliability & Updates
+- **Arabic Settings interface:** Added a one-click **العربية / English** switch on the first row of **General** with RTL layout, and fixed Theme, Floating Indicator, and Opacity controls when Settings is displayed in Arabic.
+- **Fixed held-Backspace deletion:** Holding Backspace through the end of an active Franco word now smoothly continues deleting previously committed Arabic words behind the cursor instead of stopping.
+- **Optional verified auto-install on manual update check:** Off by default under **Diagnostics**; verifies an immutable GitHub Release, file size, and SHA-256 digest before requesting Windows administrator approval.
+
 ## 0.3.0 — Araglyph Rebrand & Eight Optional Typing Features
 
 ### Rebrand & Safe Migration

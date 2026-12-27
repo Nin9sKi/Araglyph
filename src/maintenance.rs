@@ -20,7 +20,7 @@ use windows::{
     core::*,
 };
 
-pub const DLL_VER: &str = "030";
+pub const DLL_VER: &str = "042";
 pub const PROFILE_NAME: &str = "Araglyph";
 
 thread_local! {

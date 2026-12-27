@@ -44,6 +44,11 @@ impl Engine {
         let key = token.to_ascii_lowercase();
         let exact = self.data.exact_ci.contains_key(&key);
         if options.typos
+            && super::laughter(&key).is_none()
+            && !key
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.iter().all(|&v| v == w[0]))
             && !exact
             && (5..=24).contains(&key.len())
             && key.bytes().any(|b| b.is_ascii_alphabetic())
@@ -77,6 +82,10 @@ impl Engine {
         {
             choices.retain(|v| v != symbol);
             choices.insert(1, symbol.to_owned());
+            // Keep the original spelling available instead of padding with nonwords.
+            if choices.len() == 2 && limit > 2 && !choices.iter().any(|c| c == token) {
+                choices.push(token.to_owned());
+            }
         }
         choices.truncate(limit.clamp(1, 15));
         Ok(choices)
@@ -238,13 +247,17 @@ fn match_continuation(history: &str, token: &str) -> Option<&'static str> {
         "بسم الله الرحمن" => ("elra7eem elra7im elrahim alrahim", "الرحيم"),
         "السلام عليكم" => ("wra7met wara7met wra7ma wara7mat", "ورحمة"),
         "السلام عليكم ورحمة" => ("allah alah", "الله"),
-        "عليكم ورحمة الله" => ("wbarakato wabarakatoh wbarakatooh wabarakatu", "وبركاته"),
+        "عليكم ورحمة الله" => {
+            ("wbarakato wabarakatoh wbarakatooh wabarakatu", "وبركاته")
+        }
         "وعليكم السلام" => ("wra7met wara7met wara7mat", "ورحمة"),
         "الحمد لله" => ("3ala ala 3la", "على"),
         "الحمد لله على" => ("kol kul koll", "كل"),
         "لله على كل" => ("7al hal", "حال"),
         "جزاك الله" => ("kheir 5eir 5er khair khairan kheer", "خيرا"),
-        "بارك الله" | "ربنا يبارك" | "الله يبارك" => ("feek fik fek fyk", "فيك"),
+        "بارك الله" | "ربنا يبارك" | "الله يبارك" => {
+            ("feek fik fek fyk", "فيك")
+        }
         "أستغفر الله" => ("el3azeem el3azim al3azim", "العظيم"),
         "لا إله" => ("ela ella illa", "إلا"),
         "لا إله إلا" => ("allah alah", "الله"),

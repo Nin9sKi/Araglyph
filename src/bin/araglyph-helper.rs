@@ -27,6 +27,11 @@ fn main() {
 fn profile() -> Result<()> {
     let mode = std::env::args().nth(1);
     match mode.as_deref() {
+        Some("ai-worker") => return araglyph::ai_worker::serve(),
+        Some("ai-stop") => {
+            araglyph::ai_worker::stop_worker();
+            return Ok(());
+        }
         Some("preflight") => return araglyph::maintenance::preflight(),
         Some("enable") => return araglyph::maintenance::switcher(true),
         Some("disable") => return araglyph::maintenance::switcher(false),

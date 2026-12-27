@@ -62,6 +62,11 @@ struct Menu {
     width: i32,
     rx: Receiver<Vec<String>>,
     items: OnceCell<Vec<String>>,
+    reviewed: OnceCell<Vec<String>>,
+    history: RefCell<Option<String>>,
+    review: RefCell<Option<crate::live_ai::Review>>,
+    ai_state: Cell<u8>,
+    frozen: Cell<bool>,
     index: Cell<usize>,
     hover: Cell<Option<usize>>,
     ticks: Cell<u32>,
@@ -115,6 +120,11 @@ impl Popup {
             width: width_logical * dpi / 96,
             rx,
             items: OnceCell::new(),
+            reviewed: OnceCell::new(),
+            history: RefCell::default(),
+            review: RefCell::default(),
+            ai_state: Cell::new(0),
+            frozen: Cell::new(false),
             index: Cell::new(0),
             hover: Cell::new(None),
             ticks: Cell::new(0),
@@ -153,7 +163,18 @@ impl Popup {
         popup
     }
 
+    pub fn schedule_review(&self, history: String) {
+        let m = &self.0;
+        if !m.hwnd.get().is_invalid() && !m.frozen.get() {
+            m.history.replace(Some(history));
+            unsafe {
+                let _ = SetTimer(Some(m.hwnd.get()), 3, 250, None);
+            }
+        }
+    }
+
     pub fn select(&self, delta: i32) {
+        self.0.freeze();
         let m = &self.0;
         let total = m.total_choices() as i32;
         if total > 0 {
@@ -185,6 +206,7 @@ impl Popup {
 
 impl Drop for Popup {
     fn drop(&mut self) {
+        self.0.freeze();
         let h = self.0.hwnd.take();
         if !h.is_invalid() {
             MENUS.with(|map| map.borrow_mut().remove(&(h.0 as usize)));
@@ -478,8 +500,85 @@ fn create(menu: &Rc<Menu>) -> Result<()> {
 }
 
 impl Menu {
+    fn freeze(&self) {
+        self.frozen.set(true);
+        self.review.take();
+        self.history.take();
+        if self.ai_state.get() == 1 {
+            self.ai_state.set(0);
+            if !self.hwnd.get().is_invalid() {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+                }
+            }
+        }
+        if !self.hwnd.get().is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd.get()), 3);
+            }
+        }
+    }
+
+    fn review_tick(&self) {
+        if self.frozen.get()
+            || !crate::config::enabled("AiSuggestions")
+            || self.hover.get().is_some()
+            || unsafe { GetForegroundWindow() } != self.owner
+        {
+            self.freeze();
+            return;
+        }
+        if let Some(history) = self.history.take() {
+            let Some(items) = self.items.get() else {
+                self.freeze();
+                return;
+            };
+            let Some(request) =
+                crate::live_ai::start(self.raw_text.clone(), history, items.clone())
+            else {
+                self.freeze();
+                return;
+            };
+            self.review.replace(Some(request));
+            self.ai_state.set(1);
+            if !self.hwnd.get().is_invalid() {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+                }
+            }
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd.get()), 3, 60, None);
+            }
+            return;
+        }
+        let reply = self
+            .review
+            .borrow()
+            .as_ref()
+            .map(|job| job.result.try_recv());
+        match reply {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(items)) => {
+                let _ = self.reviewed.set(items);
+                self.ai_state.set(2);
+                self.show();
+            }
+            _ => {
+                self.ai_state.set(0);
+                if !self.hwnd.get().is_invalid() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+                    }
+                }
+            }
+        }
+        self.freeze();
+    }
+
     fn options(&self) -> &[String] {
-        self.items.get_or_init(|| crate::worker::finish(&self.rx))
+        self.reviewed
+            .get()
+            .unwrap_or_else(|| self.items.get_or_init(|| crate::worker::finish(&self.rx)))
     }
 
     fn has_latin_footer(&self) -> bool {
@@ -679,7 +778,12 @@ impl Menu {
 
         let hovered = self.hover.get();
         let active_idx = self.index.get();
-        let values = self.items.get().map(Vec::as_slice).unwrap_or(&[]);
+        let values = self
+            .reviewed
+            .get()
+            .or_else(|| self.items.get())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let off = self.offset();
         let ps = self.page_size.max(1);
         let visible_arabic = values.len().saturating_sub(off).min(ps);
@@ -854,7 +958,14 @@ impl Menu {
                 );
             }
 
-            let tag_w = if values.len() > ps { px(68) } else { px(36) };
+            let ai_st = self.ai_state.get();
+            let tag_w = if ai_st != 0 {
+                if values.len() > ps { px(84) } else { px(74) }
+            } else if values.len() > ps {
+                px(68)
+            } else {
+                px(36)
+            };
             let tag_rect = RECT {
                 left: row_rect.right - px(8) - tag_w,
                 right: row_rect.right - px(8),
@@ -866,7 +977,7 @@ impl Menu {
                     dc,
                     gfx,
                     tag_rect,
-                    if selected {
+                    if selected || ai_st != 0 {
                         p.accent_soft.argb(255)
                     } else {
                         p.popup_index_bg.argb(220)
@@ -1043,14 +1154,34 @@ impl Menu {
                 top: badge_top,
                 bottom: badge_top + badge_h,
             };
-            let tag_text = if values.len() > ps {
-                let page = off / ps + 1;
-                let pages = values.len().div_ceil(ps);
-                format!("ENG · {page}/{pages}")
-            } else {
-                "ENG".to_owned()
+            let ai_st = self.ai_state.get();
+            let tag_text = match (ai_st, values.len() > ps) {
+                (1, true) => {
+                    let page = off / ps + 1;
+                    let pages = values.len().div_ceil(ps);
+                    format!("AI… · {page}/{pages}")
+                }
+                (1, false) => "AI… · ENG".to_owned(),
+                (2, true) => {
+                    let page = off / ps + 1;
+                    let pages = values.len().div_ceil(ps);
+                    format!("AI · {page}/{pages}")
+                }
+                (2, false) => "AI · ENG".to_owned(),
+                (_, true) => {
+                    let page = off / ps + 1;
+                    let pages = values.len().div_ceil(ps);
+                    format!("ENG · {page}/{pages}")
+                }
+                (_, false) => "ENG".to_owned(),
             };
-            let tag_w = if values.len() > ps { px(68) } else { px(36) };
+            let tag_w = if ai_st != 0 {
+                if values.len() > ps { px(84) } else { px(74) }
+            } else if values.len() > ps {
+                px(68)
+            } else {
+                px(36)
+            };
             let mut tag_rect = RECT {
                 left: row_rect.right - px(8) - tag_w,
                 right: row_rect.right - px(8),
@@ -1078,7 +1209,7 @@ impl Menu {
 
                 let _ = SetTextColor(
                     dc,
-                    COLORREF(if selected {
+                    COLORREF(if selected || ai_st != 0 {
                         p.accent.colorref()
                     } else {
                         p.text_subtle.colorref()
@@ -1259,6 +1390,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if w.0 == 3 => {
+                menu.review_tick();
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 menu.poll();
                 return LRESULT(0);
@@ -1267,6 +1402,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_MOUSEMOVE => {
                 let y = (l.0 >> 16) as i16 as i32;
                 let next = menu.hit_row(l.0 as i16 as i32, y);
+                if next.is_some() {
+                    menu.freeze();
+                }
                 if menu.hover.replace(next) != next {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1399,6 +1537,11 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
             width: 228,
             rx,
             items: OnceCell::new(),
+            reviewed: OnceCell::new(),
+            history: RefCell::default(),
+            review: RefCell::default(),
+            ai_state: Cell::new(0),
+            frozen: Cell::new(false),
             index: Cell::new(0),
             hover: Cell::new(None),
             ticks: Cell::new(0),
@@ -1422,6 +1565,18 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
         ],
         "ezayak",
     );
+    let reviewed = make_menu(vec!["العلم".into(), "العالم".into()], "el3alam");
+    assert_eq!(reviewed.chosen(None).unwrap().0, "العلم");
+    reviewed
+        .0
+        .reviewed
+        .set(vec!["العالم".into(), "العلم".into()])
+        .unwrap();
+    assert_eq!(reviewed.chosen(None).unwrap().0, "العالم");
+    assert_eq!(reviewed.chosen(Some(1)).unwrap().0, "العلم");
+    reviewed.select(1);
+    assert!(reviewed.0.frozen.get());
+    assert_eq!(reviewed.chosen(None).unwrap().0, "العلم");
     let mut mixed = make_menu(vec!["Hello".into(), "👋".into(), "أهلا".into()], "Hello");
     Rc::get_mut(&mut mixed.0).unwrap().horizontal = true;
     assert_eq!(mixed.chosen(None), Some(("Hello".into(), false)));
@@ -1512,6 +1667,11 @@ fn popup_live_desktop_render() {
             width: 228 * dpi / 96,
             rx,
             items: OnceCell::new(),
+            reviewed: OnceCell::new(),
+            history: RefCell::default(),
+            review: RefCell::default(),
+            ai_state: Cell::new(0),
+            frozen: Cell::new(false),
             index: Cell::new(0),
             hover: Cell::new(None),
             ticks: Cell::new(0),

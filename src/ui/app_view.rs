@@ -10,8 +10,14 @@ use crate::{
         assets::AppIcon,
         components::*,
         shell::{ShellBridge, ShellEvent},
-        theme::{ThemePreference, apply_windows_chrome, hsla, hsla_alpha, sync_gpui_theme, window_hwnd},
+        theme::{
+            ThemePreference, apply_windows_chrome, hsla, hsla_alpha, sync_gpui_theme, window_hwnd,
+        },
     },
+};
+use crate::{
+    language::{self, Task},
+    ui::locale::tr,
 };
 use araglyph::{
     config::{
@@ -23,8 +29,8 @@ use araglyph::{
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Subscription, Window, WindowAppearance, div, prelude::FluentBuilder as _, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Disableable, Icon, Sizable, TitleBar, WindowExt,
@@ -127,16 +133,18 @@ pub enum Page {
     Shortcuts = 3,
     Indicator = 4,
     Diagnostics = 5,
+    Tools = 6,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Typing,
         Page::Vocabulary,
         Page::Shortcuts,
         Page::Indicator,
         Page::Diagnostics,
+        Page::Tools,
     ];
 
     pub fn title(self) -> &'static str {
@@ -147,17 +155,33 @@ impl Page {
             Page::Shortcuts => "Shortcuts",
             Page::Indicator => "Indicator",
             Page::Diagnostics => "Diagnostics",
+            Page::Tools => "Language tools",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::General => "Profile activation, system integration, appearance, and portable backups.",
-            Page::Typing => "Arabic candidate suggestions, smart URL protection, and learning behavior.",
-            Page::Vocabulary => "Custom Franco-to-Arabic dictionary entries (one Franco = Arabic pair per line).",
-            Page::Shortcuts => "Global app shortcuts and in-composition keys. Windows handles Alt + Shift natively.",
-            Page::Indicator => "Always-accessible floating language badge. Drag to move, click to switch.",
-            Page::Diagnostics => "Standalone Rust engine status, Windows TSF & COM health, and repair.",
+            Page::General => {
+                "Profile activation, system integration, appearance, and portable backups."
+            }
+            Page::Typing => {
+                "Arabic candidate suggestions, smart URL protection, and learning behavior."
+            }
+            Page::Vocabulary => {
+                "Custom Franco-to-Arabic dictionary entries (one Franco = Arabic pair per line)."
+            }
+            Page::Shortcuts => {
+                "Global app shortcuts and in-composition keys. Windows handles Alt + Shift natively."
+            }
+            Page::Indicator => {
+                "Always-accessible floating language badge. Drag to move, click to switch."
+            }
+            Page::Diagnostics => {
+                "Standalone Rust engine status, Windows TSF & COM health, and repair."
+            }
+            Page::Tools => {
+                "Convert Arabic to Franco, translate, edit or complete a sentence offline."
+            }
         }
     }
 
@@ -169,6 +193,7 @@ impl Page {
             Page::Shortcuts => AppIcon::Command,
             Page::Indicator => AppIcon::Layers,
             Page::Diagnostics => AppIcon::Activity,
+            Page::Tools => AppIcon::Languages,
         }
     }
 }
@@ -243,12 +268,17 @@ pub struct AraglyphApp {
     diag_loading: bool,
     repair_running: bool,
     update_checking: bool,
+    tool_input: Entity<TextareaState>,
+    tool_busy: bool,
+    tool_error: bool,
+    tool_result: String,
     update_result: Option<UpdateResult>,
     paused_apps: Vec<String>,
 
     // Interactive Quick Franco Tester (General page)
     test_input: Entity<InputState>,
     test_results: Vec<String>,
+    test_ai_ranked: bool,
     test_busy: bool,
     test_seq: u64,
 
@@ -320,7 +350,13 @@ impl AraglyphApp {
         });
 
         let test_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Try typing Franco (e.g. ezayak, 7abibi, shokran)...")
+            InputState::new(window, cx)
+                .placeholder(tr("Try typing Franco (e.g. ezayak, 7abibi, shokran)..."))
+        });
+        let tool_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(5)
+                .placeholder(tr("Type or paste a sentence here…"))
         });
 
         let (initial_vocab_text, custom_word_count, shortcut_count, learned_word_count) =
@@ -331,8 +367,10 @@ impl AraglyphApp {
                 .placeholder("One entry per line, for example:\n7abibi = حبيبي\nshokran = شكرا")
                 .default_value(initial_vocab_text)
         });
-        let vocab_franco_input = cx.new(|cx| InputState::new(window, cx).placeholder("Franco or /shortcut"));
-        let vocab_arabic_input = cx.new(|cx| InputState::new(window, cx).placeholder("Word or phrase"));
+        let vocab_franco_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Franco or /shortcut")));
+        let vocab_arabic_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Word or phrase")));
 
         let mut subscriptions = Vec::new();
 
@@ -352,8 +390,8 @@ impl AraglyphApp {
         // Close-to-tray interception
         let shell_close = shell.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            let close_to_tray = number("Tray", 0) != 0
-                && shell_close.lock().ok().is_some_and(|s| s.has_tray());
+            let close_to_tray =
+                number("Tray", 0) != 0 && shell_close.lock().ok().is_some_and(|s| s.has_tray());
             if close_to_tray {
                 if let Some(hwnd) = window_hwnd(window) {
                     unsafe {
@@ -371,16 +409,18 @@ impl AraglyphApp {
         });
 
         // Slider subscriptions
-        subscriptions.push(cx.subscribe(&font_slider, |_this, _, ev: &SliderEvent, cx| {
-            let SliderEvent::Change(val) = ev else {
-                return;
-            };
-            let px_val = (val.start().round() as u32).clamp(14, 36);
-            if number("CandidateSize", 16) != px_val {
-                let _ = set("CandidateSize", px_val);
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&font_slider, |_this, _, ev: &SliderEvent, cx| {
+                let SliderEvent::Change(val) = ev else {
+                    return;
+                };
+                let px_val = (val.start().round() as u32).clamp(14, 36);
+                if number("CandidateSize", 16) != px_val {
+                    let _ = set("CandidateSize", px_val);
+                    cx.notify();
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(&size_slider, |this, _, ev: &SliderEvent, cx| {
             let SliderEvent::Change(val) = ev else {
                 return;
@@ -392,17 +432,19 @@ impl AraglyphApp {
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&opacity_slider, |this, _, ev: &SliderEvent, cx| {
-            let SliderEvent::Change(val) = ev else {
-                return;
-            };
-            let pct = (val.start().round() as u32).clamp(40, 100);
-            if number("Opacity", 92) != pct {
-                let _ = set("Opacity", pct);
-                this.sync_badge();
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&opacity_slider, |this, _, ev: &SliderEvent, cx| {
+                let SliderEvent::Change(val) = ev else {
+                    return;
+                };
+                let pct = (val.start().round() as u32).clamp(40, 100);
+                if number("Opacity", 92) != pct {
+                    let _ = set("Opacity", pct);
+                    this.sync_badge();
+                    cx.notify();
+                }
+            }),
+        );
 
         // Vocabulary dirty flag tracking
         subscriptions.push(cx.subscribe(&vocab_editor, |this, _, ev: &InputEvent, cx| {
@@ -413,12 +455,14 @@ impl AraglyphApp {
         }));
 
         // Live Franco quick-tester subscription (supports single words and multi-word sentence context)
-        subscriptions.push(cx.subscribe(&test_input, |this, state, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let raw = state.read(cx).value().to_string();
-                this.query_test_phrase(raw, cx);
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&test_input, |this, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let raw = state.read(cx).value().to_string();
+                    this.query_test_phrase(raw, cx);
+                }
+            }),
+        );
 
         let mut this = Self {
             page: Page::General,
@@ -436,10 +480,15 @@ impl AraglyphApp {
             diag_loading: false,
             repair_running: false,
             update_checking: false,
+            tool_input,
+            tool_busy: false,
+            tool_error: false,
+            tool_result: String::new(),
             update_result: None,
             paused_apps: list_paused_apps(),
             test_input,
             test_results: Vec::new(),
+            test_ai_ranked: false,
             test_busy: false,
             test_seq: 0,
             font_slider,
@@ -459,6 +508,12 @@ impl AraglyphApp {
         this.check_engine_async(cx);
         this.refresh_diagnostics_async(cx);
         this.start_shell_event_pump(shell_rx, window, cx);
+        if number("AiSuggestions", 0) == 1
+            && language::installed()
+            && !std::env::args().any(|a| a == "--smoke")
+        {
+            std::thread::spawn(araglyph::ai_worker::ensure_started);
+        }
         this.focus_handle.focus(window, cx);
         this
     }
@@ -516,9 +571,12 @@ impl AraglyphApp {
         let font_px = number("CandidateSize", 16).clamp(14, 36) as f32;
         let badge_size = number("Size", 100).clamp(75, 175) as f32;
         let badge_opacity = number("Opacity", 92).clamp(40, 100) as f32;
-        self.font_slider.update(cx, |s, cx| s.set_value(font_px, window, cx));
-        self.size_slider.update(cx, |s, cx| s.set_value(badge_size, window, cx));
-        self.opacity_slider.update(cx, |s, cx| s.set_value(badge_opacity, window, cx));
+        self.font_slider
+            .update(cx, |s, cx| s.set_value(font_px, window, cx));
+        self.size_slider
+            .update(cx, |s, cx| s.set_value(badge_size, window, cx));
+        self.opacity_slider
+            .update(cx, |s, cx| s.set_value(badge_opacity, window, cx));
     }
 
     fn sync_badge(&self) {
@@ -598,15 +656,13 @@ impl AraglyphApp {
                         }
                         ShellEvent::HotkeyWarning(msg) => {
                             window.push_notification(
-                                Notification::warning(msg).title("Shortcut Unavailable"),
+                                Notification::warning(msg).title(tr("Shortcut Unavailable")),
                                 cx,
                             );
                         }
                         ShellEvent::ActionError(msg) => {
-                            window.push_notification(
-                                Notification::error(msg).title("Araglyph"),
-                                cx,
-                            );
+                            window
+                                .push_notification(Notification::error(msg).title("Araglyph"), cx);
                         }
                         ShellEvent::StateChanged => {
                             view.update(cx, |this, cx| {
@@ -638,15 +694,17 @@ impl AraglyphApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    araglyph::Engine::connect().and_then(|e| e.query("ezayak"))
-                })
+                .spawn(async move { araglyph::Engine::connect().and_then(|e| e.query("ezayak")) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.engine_health = match res {
-                    Ok(v) if !v.is_empty() => EngineHealth::Ready { sample_count: v.len() },
+                    Ok(v) if !v.is_empty() => EngineHealth::Ready {
+                        sample_count: v.len(),
+                    },
                     Ok(_) => EngineHealth::Error("Engine returned no candidates".into()),
-                    Err(e) => EngineHealth::Error(format!("Engine error 0x{:08X}", e.code().0 as u32)),
+                    Err(e) => {
+                        EngineHealth::Error(format!("Engine error 0x{:08X}", e.code().0 as u32))
+                    }
                 };
                 cx.notify();
             });
@@ -658,13 +716,14 @@ impl AraglyphApp {
         if self.update_checking {
             return;
         }
+        let install = number("InstallOnCheck", 0) == 1 && !self.vocab_dirty;
         self.update_checking = true;
         self.update_result = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { app::check_github_release() })
+                .spawn(async move { app::check_github_release(install) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.update_checking = false;
@@ -703,30 +762,33 @@ impl AraglyphApp {
     fn query_test_phrase(&mut self, raw: String, cx: &mut Context<Self>) {
         self.test_seq = self.test_seq.wrapping_add(1);
         let seq = self.test_seq;
-        let words: Vec<String> = raw
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        let words: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
         let Some(token) = words.last().cloned() else {
             self.test_results.clear();
+            self.test_ai_ranked = false;
             self.test_busy = false;
             cx.notify();
             return;
         };
         if token.is_empty() || !token.is_ascii() || token.len() > 64 {
             self.test_results.clear();
+            self.test_ai_ranked = false;
             self.test_busy = false;
             cx.notify();
             return;
         }
         let preceding = words[..words.len().saturating_sub(1)].to_vec();
+        self.test_ai_ranked = false;
         self.test_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let token_for_ai = token.clone();
+            let (res, hist_str) = cx
                 .background_executor()
                 .spawn(async move {
-                    let engine = araglyph::Engine::connect()?;
+                    let Ok(engine) = araglyph::Engine::connect() else {
+                        return (Vec::new(), String::new());
+                    };
                     let mut history_words: Vec<String> = Vec::new();
                     for prev_tok in preceding {
                         if prev_tok.is_ascii() && prev_tok.len() <= 64 {
@@ -746,22 +808,56 @@ impl AraglyphApp {
                             }
                         }
                     }
-                    let hist = if history_words.is_empty() {
-                        None
-                    } else {
-                        Some(history_words.join(" "))
-                    };
-                    engine.suggest(&token, hist.as_deref(), 6)
+                    let hist = history_words.join(" ");
+                    let list = engine
+                        .suggest(&token, (!hist.is_empty()).then_some(hist.as_str()), 6)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(6)
+                        .collect();
+                    (list, hist)
                 })
                 .await;
+            let list_for_ai = res.clone();
             let _ = this.update(cx, |this, cx| {
                 if this.test_seq != seq {
                     return;
                 }
                 this.test_busy = false;
-                this.test_results = res.unwrap_or_default().into_iter().take(6).collect();
+                this.test_results = res;
                 cx.notify();
             });
+            if number("AiSuggestions", 0) == 1
+                && language::installed()
+                && token_for_ai.len() >= 3
+                && list_for_ai.len() >= 2
+            {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let still_current = this
+                    .update(cx, |this, _| this.test_seq == seq)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                let ranked = cx
+                    .background_executor()
+                    .spawn(async move {
+                        araglyph::live_ai::rank_preview(&token_for_ai, &hist_str, list_for_ai)
+                    })
+                    .await;
+                if let Some(updated) = ranked {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.test_seq != seq {
+                            return;
+                        }
+                        this.test_results = updated;
+                        this.test_ai_ranked = true;
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -780,7 +876,7 @@ impl AraglyphApp {
                         "Line {} must use the format: Franco = Arabic",
                         idx + 1
                     ))
-                    .title("Vocabulary Format Error"),
+                    .title(tr("Vocabulary Format Error")),
                     cx,
                 );
                 return;
@@ -804,13 +900,13 @@ impl AraglyphApp {
                         "Saved {} custom words and {} personal shortcuts.",
                         self.custom_word_count, self.shortcut_count
                     ))
-                    .title("Vocabulary Saved"),
+                    .title(tr("Vocabulary Saved")),
                     cx,
                 );
             }
             Err(e) => {
                 window.push_notification(
-                    Notification::error(e.message()).title("Could Not Save Vocabulary"),
+                    Notification::error(e.message()).title(tr("Could Not Save Vocabulary")),
                     cx,
                 );
             }
@@ -823,7 +919,8 @@ impl AraglyphApp {
         let arabic = self.vocab_arabic_input.read(cx).value().trim().to_owned();
         if franco.is_empty() || arabic.is_empty() {
             window.push_notification(
-                Notification::warning("Enter both a Franco word and its Arabic text.").title("Incomplete Entry"),
+                Notification::warning(tr("Enter both a Franco word and its Arabic text."))
+                    .title(tr("Incomplete Entry")),
                 cx,
             );
             return;
@@ -831,7 +928,7 @@ impl AraglyphApp {
         let candidate_line = vocab::editor_entry(&franco, &arabic);
         if let Err(e) = vocab::parse_words(&candidate_line) {
             window.push_notification(
-                Notification::error(e.message()).title("Invalid Entry"),
+                Notification::error(e.message()).title(tr("Invalid Entry")),
                 cx,
             );
             return;
@@ -868,14 +965,17 @@ impl AraglyphApp {
                         "Ctrl + Alt + {} is already assigned to another Araglyph shortcut.",
                         letter_vk as u8 as char
                     ))
-                    .title("Duplicate Shortcut"),
+                    .title(tr("Duplicate Shortcut")),
                     cx,
                 );
                 return;
             }
         }
         if let Err(e) = set(key_name, letter_vk) {
-            window.push_notification(Notification::error(e.message()).title("Shortcut Error"), cx);
+            window.push_notification(
+                Notification::error(e.message()).title(tr("Shortcut Error")),
+                cx,
+            );
             return;
         }
         self.capturing_shortcut = None;
@@ -885,7 +985,7 @@ impl AraglyphApp {
                 "Shortcut updated to Ctrl + Alt + {}.",
                 letter_vk as u8 as char
             ))
-            .title("Shortcut Saved"),
+            .title(tr("Shortcut Saved")),
             cx,
         );
         cx.notify();
@@ -916,7 +1016,11 @@ impl AraglyphApp {
         match app::pick_file(hwnd, true, words) {
             Ok(Some(path)) => match app::save_file(&path, words) {
                 Ok(()) => {
-                    let kind = if words { "Vocabulary exported" } else { "Backup saved" };
+                    let kind = if words {
+                        tr("Vocabulary exported")
+                    } else {
+                        tr("Backup saved")
+                    };
                     window.push_notification(
                         Notification::success(format!(
                             "{kind} to {}.",
@@ -929,12 +1033,18 @@ impl AraglyphApp {
                     );
                 }
                 Err(e) => {
-                    window.push_notification(Notification::error(e.message()).title("Export Failed"), cx);
+                    window.push_notification(
+                        Notification::error(e.message()).title(tr("Export Failed")),
+                        cx,
+                    );
                 }
             },
             Ok(None) => {}
             Err(e) => {
-                window.push_notification(Notification::error(e.message()).title("File Dialog Error"), cx);
+                window.push_notification(
+                    Notification::error(e.message()).title(tr("File Dialog Error")),
+                    cx,
+                );
             }
         }
     }
@@ -945,7 +1055,10 @@ impl AraglyphApp {
             Ok(Some(p)) => p,
             Ok(None) => return,
             Err(e) => {
-                window.push_notification(Notification::error(e.message()).title("File Dialog Error"), cx);
+                window.push_notification(
+                    Notification::error(e.message()).title(tr("File Dialog Error")),
+                    cx,
+                );
                 return;
             }
         };
@@ -956,9 +1069,17 @@ impl AraglyphApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
         let desc = if words {
-            format!("Replace your current custom and learned vocabulary with \"{file_label}\"?")
+            if crate::ui::locale::arabic() {
+                format!("استبدال المفردات الشخصية والاختيارات المحفوظة بمحتويات «{file_label}»؟")
+            } else {
+                format!("Replace your current custom and learned vocabulary with \"{file_label}\"?")
+            }
         } else {
-            format!("Replace core preferences and vocabulary from backup \"{file_label}\"?")
+            if crate::ui::locale::arabic() {
+                format!("استبدال التفضيلات والمفردات بالنسخة «{file_label}»؟")
+            } else {
+                format!("Replace core preferences and vocabulary from backup \"{file_label}\"?")
+            }
         };
 
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -966,15 +1087,15 @@ impl AraglyphApp {
             let ent_ok = entity.clone();
             dialog
                 .title(if words {
-                    "Import Vocabulary"
+                    tr("Import Vocabulary")
                 } else {
-                    "Restore Backup"
+                    tr("Restore Backup")
                 })
                 .description(desc.clone())
-                .ok_text(if words { "Import" } else { "Restore" })
+                .ok_text(if words { tr("Import") } else { tr("Restore") })
                 .ok_variant(ButtonVariant::Primary)
                 .show_cancel(true)
-                .cancel_text("Cancel")
+                .cancel_text(tr("Cancel"))
                 .on_ok(move |_, window, cx| {
                     match app::load_file(&path_ok, words) {
                         Ok(()) => {
@@ -991,17 +1112,17 @@ impl AraglyphApp {
                             }
                             window.push_notification(
                                 Notification::success(if words {
-                                    "Vocabulary imported successfully."
+                                    tr("Vocabulary imported successfully.")
                                 } else {
-                                    "Preferences and vocabulary restored."
+                                    tr("Preferences and vocabulary restored.")
                                 })
-                                .title("Restore Complete"),
+                                .title(tr("Restore Complete")),
                                 cx,
                             );
                         }
                         Err(e) => {
                             window.push_notification(
-                                Notification::error(e.message()).title("Import Failed"),
+                                Notification::error(e.message()).title(tr("Import Failed")),
                                 cx,
                             );
                         }
@@ -1016,11 +1137,11 @@ impl AraglyphApp {
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let ent = entity.clone();
             dialog
-                .title("Restore local backup?")
-                .description("This safely restores your previous local snapshot of words, shortcuts, learned choices, and preferences. Export your current setup first if you want to keep both.")
-                .ok_text("Restore")
+                .title(tr("Restore local backup?"))
+                .description(tr("This safely restores your previous local snapshot of words, shortcuts, learned choices, and preferences. Export your current setup first if you want to keep both."))
+                .ok_text(tr("Restore"))
                 .show_cancel(true)
-                .cancel_text("Cancel")
+                .cancel_text(tr("Cancel"))
                 .on_ok(move |_, window, cx| {
                     match vocab::restore_previous() {
                         Ok(()) => {
@@ -1036,13 +1157,13 @@ impl AraglyphApp {
                                 });
                             }
                             window.push_notification(
-                                Notification::success("Previous local backup restored.").title("Restore Complete"),
+                                Notification::success(tr("Previous local backup restored.")).title(tr("Restore Complete")),
                                 cx,
                             );
                         }
                         Err(_) => {
                             window.push_notification(
-                                Notification::error("No valid local backup could be read or restored.").title("Restore Failed"),
+                                Notification::error(tr("No valid local backup could be read or restored.")).title(tr("Restore Failed")),
                                 cx,
                             );
                         }
@@ -1057,14 +1178,14 @@ impl AraglyphApp {
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let ent = entity.clone();
             dialog
-                .title("Clear Learned Choices")
+                .title(tr("Clear Learned Choices"))
                 .description(
-                    "Clear learned choices from your active vocabulary? Custom entries stay intact. A local backup may retain older choices.",
+                    tr("Clear learned choices from your active vocabulary? Custom entries stay intact. A local backup may retain older choices."),
                 )
-                .ok_text("Clear Learned")
+                .ok_text(tr("Clear Learned"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
-                .cancel_text("Cancel")
+                .cancel_text(tr("Cancel"))
                 .on_ok(move |_, window, cx| {
                     let res = vocab::read().and_then(|mut words| {
                         words.retain(|(kind, _), _| *kind != 'L');
@@ -1079,13 +1200,13 @@ impl AraglyphApp {
                                 });
                             }
                             window.push_notification(
-                                Notification::success("Learned selections cleared.").title("Reset Complete"),
+                                Notification::success(tr("Learned selections cleared.")).title(tr("Reset Complete")),
                                 cx,
                             );
                         }
                         Err(e) => {
                             window.push_notification(
-                                Notification::error(e.message()).title("Could Not Reset"),
+                                Notification::error(e.message()).title(tr("Could Not Reset")),
                                 cx,
                             );
                         }
@@ -1103,7 +1224,7 @@ impl AraglyphApp {
             Ok(plan) => plan,
             Err(e) => {
                 window.push_notification(
-                    Notification::error(e.message()).title("Repair Preflight Failed"),
+                    Notification::error(e.message()).title(tr("Repair Preflight Failed")),
                     cx,
                 );
                 return;
@@ -1111,7 +1232,7 @@ impl AraglyphApp {
         };
 
         let question = if plan.is_empty() {
-            "Both 32-bit and 64-bit COM registrations are intact. Verify activation and the installed engine for both architectures without making system changes?".to_owned()
+            tr("Both 32-bit and 64-bit COM registrations are intact. Verify activation and the installed engine for both architectures without making system changes?").to_owned()
         } else {
             format!(
                 "Restore missing Araglyph COM registration for {plan:?}-bit applications and verify activation? Windows will request administrator permission."
@@ -1126,16 +1247,16 @@ impl AraglyphApp {
             let ent = entity.clone();
             let plan_run = plan_arc.clone();
             dialog
-                .title("Repair & Verify Araglyph")
+                .title(tr("Repair & Verify Araglyph"))
                 .description(question.clone())
                 .ok_text(if plan_run.is_empty() {
-                    "Run Probes"
+                    tr("Run Probes")
                 } else {
-                    "Repair Now"
+                    tr("Repair Now")
                 })
                 .ok_variant(ButtonVariant::Primary)
                 .show_cancel(true)
-                .cancel_text("Cancel")
+                .cancel_text(tr("Cancel"))
                 .on_ok(move |_, window, cx| {
                     let Some(view) = ent.upgrade() else {
                         return true;
@@ -1163,13 +1284,15 @@ impl AraglyphApp {
                                 match res {
                                     Ok(msg) => {
                                         window.push_notification(
-                                            Notification::success(msg).title("Verification Passed"),
+                                            Notification::success(msg)
+                                                .title(tr("Verification Passed")),
                                             cx,
                                         );
                                     }
                                     Err(e) => {
                                         window.push_notification(
-                                            Notification::error(e.message()).title("Repair Failed"),
+                                            Notification::error(e.message())
+                                                .title(tr("Repair Failed")),
                                             cx,
                                         );
                                     }
@@ -1183,7 +1306,12 @@ impl AraglyphApp {
         });
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Live shortcut letter capture mode on Shortcuts page
         if let Some(target_key) = self.capturing_shortcut {
             if event.keystroke.key == "escape" {
@@ -1212,6 +1340,7 @@ impl AraglyphApp {
                 "3" => self.set_page(Page::Vocabulary, cx),
                 "4" => self.set_page(Page::Shortcuts, cx),
                 "5" => self.set_page(Page::Indicator, cx),
+                "7" => self.set_page(Page::Tools, cx),
                 "6" => self.set_page(Page::Diagnostics, cx),
                 "r" => {
                     self.check_engine_async(cx);
@@ -1277,7 +1406,8 @@ impl AraglyphApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Err(e) = app::switch() {
                                             window.push_notification(
-                                                Notification::error(e.message()).title("Language Switch"),
+                                                Notification::error(e.message())
+                                                    .title(tr("Language Switch")),
                                                 cx,
                                             );
                                         } else {
@@ -1287,7 +1417,11 @@ impl AraglyphApp {
                                     }))
                                     .child(status_pill(
                                         self.active_label.clone(),
-                                        if is_araglyph { Tone::Accent } else { Tone::Neutral },
+                                        if is_araglyph {
+                                            Tone::Accent
+                                        } else {
+                                            Tone::Neutral
+                                        },
                                         None,
                                         p,
                                     )),
@@ -1327,8 +1461,16 @@ impl AraglyphApp {
         let mut nav_list = v_flex().w_full().gap(px(3.));
         for (idx, page) in Page::ALL.into_iter().enumerate() {
             let active = self.page == page;
-            let fg = if active { hsla(p.text) } else { hsla(p.text_muted) };
-            let icon_fg = if active { hsla(p.accent) } else { hsla(p.text_muted) };
+            let fg = if active {
+                hsla(p.text)
+            } else {
+                hsla(p.text_muted)
+            };
+            let icon_fg = if active {
+                hsla(p.accent)
+            } else {
+                hsla(p.text_muted)
+            };
 
             let mut item = h_flex()
                 .id(("nav-item", idx))
@@ -1360,17 +1502,11 @@ impl AraglyphApp {
                     h_flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .w(px(3.))
-                                .h(px(16.))
-                                .rounded_full()
-                                .bg(if active {
-                                    hsla(p.brand_cyan)
-                                } else {
-                                    gpui::transparent_black()
-                                }),
-                        )
+                        .child(div().w(px(3.)).h(px(16.)).rounded_full().bg(if active {
+                            hsla(p.brand_cyan)
+                        } else {
+                            gpui::transparent_black()
+                        }))
                         .child(Icon::new(page.icon()).size(px(15.5)).text_color(icon_fg))
                         .child(
                             div()
@@ -1381,7 +1517,7 @@ impl AraglyphApp {
                                     FontWeight::MEDIUM
                                 })
                                 .text_color(fg)
-                                .child(page.title()),
+                                .child(tr(page.title())),
                         ),
                 )
                 .when(page == Page::Vocabulary && self.vocab_dirty, |el| {
@@ -1412,7 +1548,7 @@ impl AraglyphApp {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(hsla(p.text_muted))
-                                    .child("One language. Two scripts."),
+                                    .child(tr("One language. Two scripts.")),
                             ),
                     )
                     .child(nav_list),
@@ -1431,8 +1567,8 @@ impl AraglyphApp {
                             .justify_between()
                             .text_size(px(11.))
                             .text_color(hsla(p.text_subtle))
-                            .child("v0.3.0 · GPUI")
-                            .child("Ctrl+1–6"),
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"), " · GPUI"))
+                            .child("Ctrl+1–7"),
                     ),
             )
     }
@@ -1445,21 +1581,23 @@ impl AraglyphApp {
 
         let (banner_title, banner_desc, banner_tone) = match &self.engine_health {
             EngineHealth::Checking => (
-                "Initializing built-in Rust engine...",
-                "Loading standalone offline Arabic lexicon and context model.",
+                tr("Initializing built-in Rust engine..."),
+                tr("Loading standalone offline Arabic lexicon and context model."),
                 Tone::Neutral,
             ),
             EngineHealth::Ready { sample_count } => (
-                "Standalone offline engine ready",
+                tr("Standalone offline engine ready"),
                 if *sample_count > 0 {
-                    "Built-in Rust Arabizi engine active · 100% offline · zero external dependencies."
+                    tr(
+                        "Built-in Rust Arabizi engine active · 100% offline · zero external dependencies.",
+                    )
                 } else {
-                    "Built-in engine active."
+                    tr("Built-in engine active.")
                 },
                 Tone::Success,
             ),
             EngineHealth::Error(msg) => (
-                "Engine check needs attention",
+                tr("Engine check needs attention"),
                 msg.as_str(),
                 Tone::Danger,
             ),
@@ -1472,9 +1610,9 @@ impl AraglyphApp {
                     .text_size(px(11.5))
                     .text_color(hsla(p.text_subtle))
                     .child(if self.test_busy {
-                        "Looking up candidates..."
+                        tr("Looking up candidates...")
                     } else {
-                        "Type a Franco word above to preview offline Arabic candidates immediately."
+                        tr("Type a Franco word above to preview offline Arabic candidates immediately.")
                     }),
             );
         } else {
@@ -1512,16 +1650,36 @@ impl AraglyphApp {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if idx == 0 { hsla(p.accent) } else { hsla(p.text) })
+                                .text_color(if idx == 0 {
+                                    hsla(p.accent)
+                                } else {
+                                    hsla(p.text)
+                                })
                                 .child(cand.clone()),
                         ),
                 );
+            }
+            if self.test_ai_ranked {
+                test_pills = test_pills.child(status_pill("AI", Tone::Accent, Some(AppIcon::Sparkles), p));
             }
         }
 
         v_flex()
             .w_full()
             .gap(px(16.))
+            .child(card_group(p).child(setting_row(
+                "interface-language", AppIcon::Languages, tr("Interface language"),
+                if crate::ui::locale::arabic() {"العربية"} else {"English"},
+                Button::new("change-interface-language").primary().small()
+                    .label(if crate::ui::locale::arabic() {"English"} else {"العربية"})
+                    .on_click(cx.listener(|_,_,window,cx|{
+                        let ar = !crate::ui::locale::arabic();
+                        match araglyph::config::set_desktop("ArabicUI",ar) {
+                            Ok(())=>crate::ui::locale::set_arabic(ar),
+                            Err(e)=>{window.push_notification(Notification::error(e.message()),cx);}
+                        }
+                        cx.notify();
+                    })),p)))
             // Compact status & live tester card
             .child(
                 card_group(p)
@@ -1543,7 +1701,7 @@ impl AraglyphApp {
                                             .child(status_pill(banner_title, banner_tone, None, p))
                                             .when(!tsf_available, |el| {
                                                 el.child(status_pill(
-                                                    "Profile Unavailable",
+                                                    tr("Profile Unavailable"),
                                                     Tone::Warning,
                                                     Some(AppIcon::TriangleAlert),
                                                     p,
@@ -1563,7 +1721,7 @@ impl AraglyphApp {
                                     .small()
                                     .ghost()
                                     .icon(AppIcon::RefreshCw)
-                                    .tooltip("Re-verify local engine")
+                                    .tooltip(tr("Re-verify local engine"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_engine_async(cx);
                                         this.refresh_live_flags();
@@ -1598,11 +1756,11 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-tsf-enabled",
                                 AppIcon::Languages,
-                                "Araglyph in Arabic (Egypt)",
+                                tr("Araglyph in Arabic (Egypt)"),
                                 if tsf_available {
-                                    "Register Araglyph in the Windows language switcher under Arabic (Egypt)"
+                                    tr("Register Araglyph in the Windows language switcher under Arabic (Egypt)")
                                 } else {
-                                    "Profile not registered yet — install Araglyph or check Diagnostics"
+                                    tr("Profile not registered yet — install Araglyph or check Diagnostics")
                                 },
                                 Switch::new("sw-tsf-enabled")
                                     .checked(tsf_on)
@@ -1613,9 +1771,9 @@ impl AraglyphApp {
                                                 this.refresh_live_flags();
                                                 window.push_notification(
                                                     Notification::success(if *checked {
-                                                        "Araglyph enabled under Arabic (Egypt)."
+                                                        tr("Araglyph enabled under Arabic (Egypt).")
                                                     } else {
-                                                        "Araglyph disabled in switcher. Arabic 101 remains intact."
+                                                        tr("Araglyph disabled in switcher. Arabic 101 remains intact.")
                                                     }),
                                                     cx,
                                                 );
@@ -1623,7 +1781,7 @@ impl AraglyphApp {
                                             Err(e) => {
                                                 window.push_notification(
                                                     Notification::error(e.message())
-                                                        .title("Profile Update Failed"),
+                                                        .title(tr("Profile Update Failed")),
                                                     cx,
                                                 );
                                             }
@@ -1636,11 +1794,11 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-prefer-arabic",
                                 AppIcon::Star,
-                                "Preferred Arabic profile",
+                                tr("Preferred Arabic profile"),
                                 if self.tsf_preferred {
-                                    "Araglyph is currently the default keyboard when switching to Arabic (Egypt)"
+                                    tr("Araglyph is currently the default keyboard when switching to Arabic (Egypt)")
                                 } else {
-                                    "Make Araglyph the default profile for Arabic (Egypt) while keeping Arabic 101"
+                                    tr("Make Araglyph the default profile for Arabic (Egypt) while keeping Arabic 101")
                                 },
                                 h_flex()
                                     .items_center()
@@ -1652,7 +1810,7 @@ impl AraglyphApp {
                                         Button::new("btn-prefer")
                                             .small()
                                             .primary()
-                                            .label("Use Araglyph")
+                                            .label(tr("Use Araglyph"))
                                             .disabled(!tsf_on)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 match app::prefer() {
@@ -1660,7 +1818,7 @@ impl AraglyphApp {
                                                         this.refresh_live_flags();
                                                         window.push_notification(
                                                             Notification::success(
-                                                                "Araglyph is now your preferred Arabic (Egypt) keyboard.",
+                                                                tr("Araglyph is now your preferred Arabic (Egypt) keyboard."),
                                                             ),
                                                             cx,
                                                         );
@@ -1668,7 +1826,7 @@ impl AraglyphApp {
                                                     Err(e) => {
                                                         window.push_notification(
                                                             Notification::error(e.message())
-                                                                .title("Could Not Set Preference"),
+                                                                .title(tr("Could Not Set Preference")),
                                                             cx,
                                                         );
                                                     }
@@ -1682,14 +1840,14 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-autostart",
                                 AppIcon::Power,
-                                "Start with Windows",
-                                "Launch silently in the system tray when you sign in",
+                                tr("Start with Windows"),
+                                tr("Launch silently in the system tray when you sign in"),
                                 Switch::new("sw-autostart")
                                     .checked(self.autostart_on)
                                     .on_change(cx.listener(|this, checked: &bool, window, cx| {
                                         if let Err(e) = app::set_autostart(*checked) {
                                             window.push_notification(
-                                                Notification::error(e.message()).title("Startup Setting Failed"),
+                                                Notification::error(e.message()).title(tr("Startup Setting Failed")),
                                                 cx,
                                             );
                                         }
@@ -1702,8 +1860,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-tray",
                                 AppIcon::PanelBottom,
-                                "Close to system tray",
-                                "Keep global shortcuts and the floating indicator running when closing this window",
+                                tr("Close to system tray"),
+                                tr("Keep global shortcuts and the floating indicator running when closing this window"),
                                 Switch::new("sw-tray")
                                     .checked(tray_on)
                                     .on_change(cx.listener(|_, checked: &bool, window, cx| {
@@ -1728,12 +1886,12 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-theme",
                                 AppIcon::Palette,
-                                "Theme",
-                                "Follow Windows 11 automatically or choose Light / Dark",
+                                tr("Theme"),
+                                tr("Follow Windows 11 automatically or choose Light / Dark"),
                                 segmented_shell(p)
                                     .child(segment_item(
                                         "seg-theme-sys",
-                                        "System",
+                                        tr("System"),
                                         Some(AppIcon::Monitor),
                                         theme_pref == ThemePreference::System,
                                         p,
@@ -1744,7 +1902,7 @@ impl AraglyphApp {
                                     ))
                                     .child(segment_item(
                                         "seg-theme-light",
-                                        "Light",
+                                        tr("Light"),
                                         Some(AppIcon::Sun),
                                         theme_pref == ThemePreference::Light,
                                         p,
@@ -1755,7 +1913,7 @@ impl AraglyphApp {
                                     ))
                                     .child(segment_item(
                                         "seg-theme-dark",
-                                        "Dark",
+                                        tr("Dark"),
                                         Some(AppIcon::Moon),
                                         theme_pref == ThemePreference::Dark,
                                         p,
@@ -1770,8 +1928,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-mica",
                                 AppIcon::Sparkles,
-                                "Windows 11 Mica backdrop",
-                                "Subtle translucent desktop material behind the sidebar and window",
+                                tr("Windows 11 Mica backdrop"),
+                                tr("Subtle translucent desktop material behind the sidebar and window"),
                                 Switch::new("sw-mica")
                                     .checked(self.mica_enabled)
                                     .on_change(cx.listener(|this, checked: &bool, window, cx| {
@@ -1792,12 +1950,12 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-backup-save",
                                 AppIcon::Download,
-                                "Export portable backup",
-                                "Save preferences, feature toggles, shortcuts and vocabulary to an .araglyph file",
+                                tr("Export portable backup"),
+                                tr("Save preferences, feature toggles, shortcuts and vocabulary to an .araglyph file"),
                                 Button::new("btn-backup-save")
                                     .small()
                                     .icon(AppIcon::Save)
-                                    .label("Save...")
+                                    .label(tr("Save..."))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_export(false, window, cx);
                                     })),
@@ -1807,12 +1965,12 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-backup-restore",
                                 AppIcon::Upload,
-                                "Restore preferences and words",
-                                "Atomically restore from an .araglyph or legacy .7arf backup file with full validation",
+                                tr("Restore preferences and words"),
+                                tr("Atomically restore from an .araglyph or legacy .7arf backup file with full validation"),
                                 Button::new("btn-backup-restore")
                                     .small()
                                     .icon(AppIcon::FolderOpen)
-                                    .label("Open...")
+                                    .label(tr("Open..."))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_import(false, window, cx);
                                     })),
@@ -1842,13 +2000,13 @@ impl AraglyphApp {
                                                     .items_center()
                                                     .gap(px(8.))
                                                     .child(brand_wordmark(26., p))
-                                                    .child(kbd_cap("v0.3.0", true, p)),
+                                                    .child(kbd_cap(concat!("v",env!("CARGO_PKG_VERSION")), true, p)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(hsla(p.text_muted))
-                                                    .child("Native Franco Arabic transliteration for Windows. One language. Two scripts."),
+                                                    .child(tr("Native Franco Arabic transliteration for Windows. One language. Two scripts.")),
                                             ),
                                     )
                                     .child(status_pill(
@@ -1921,7 +2079,11 @@ impl AraglyphApp {
                     .checked(araglyph::config::enabled(key))
                     .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                         if let Err(err) = set(key, u32::from(*checked)) {
-                            window.push_notification(Notification::error(err.message()).title("Could not save option"), cx);
+                            window.push_notification(
+                                Notification::error(err.message())
+                                    .title(tr("Could not save option")),
+                                cx,
+                            );
                         } else if key == "PerApp" {
                             this.paused_apps = list_paused_apps();
                         }
@@ -1938,7 +2100,7 @@ impl AraglyphApp {
                     Button::new(("resume-app", idx))
                         .xsmall()
                         .label(format!("{exe}  ×"))
-                        .tooltip("Click to resume Araglyph in this app")
+                        .tooltip(tr("Click to resume Araglyph in this app"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Err(err) = remove_app_pause(&exe_name) {
                                 window.push_notification(Notification::error(err.message()), cx);
@@ -1969,18 +2131,20 @@ impl AraglyphApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hsla(p.text_muted))
-                                    .child("Saved per-app pauses (click an app to resume)"),
+                                    .child(tr("Saved per-app pauses (click an app to resume)")),
                             )
                             .child(
                                 Button::new("btn-clear-paused-apps")
                                     .xsmall()
                                     .ghost()
-                                    .label("Resume all")
+                                    .label(tr("Resume all"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let _ = clear_paused_apps();
                                         this.paused_apps = list_paused_apps();
                                         window.push_notification(
-                                            Notification::info("Cleared all saved per-app pauses."),
+                                            Notification::info(tr(
+                                                "Cleared all saved per-app pauses.",
+                                            )),
                                             cx,
                                         );
                                         cx.notify();
@@ -2023,8 +2187,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-candidates",
                                 AppIcon::SlidersHorizontal,
-                                "Candidate suggestions",
-                                "Show a focus-preserving Arabic suggestion menu while typing Franco",
+                                tr("Candidate suggestions"),
+                                tr("Show a focus-preserving Arabic suggestion menu while typing Franco"),
                                 Switch::new("sw-candidates")
                                     .checked(candidates_on)
                                     .on_change(cx.listener(|_, checked: &bool, _, cx| {
@@ -2037,8 +2201,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-cand-count",
                                 AppIcon::Layers,
-                                "Suggestion count",
-                                "Total choices available before the original spelling",
+                                tr("Suggestion count"),
+                                tr("Total choices available before the original spelling"),
                                 count_picker,
                                 p,
                             ))
@@ -2046,8 +2210,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-arabic-size",
                                 AppIcon::Type,
-                                "Arabic font size",
-                                "Size of Arabic candidate text in the popup menu (14 – 36 px)",
+                                tr("Arabic font size"),
+                                tr("Size of Arabic candidate text in the popup menu (14 – 36 px)"),
                                 h_flex()
                                     .items_center()
                                     .gap(px(10.))
@@ -2059,8 +2223,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-pick-mode",
                                 AppIcon::Keyboard,
-                                "Candidate shortcuts",
-                                "Keys used to pick a numbered candidate directly from the popup",
+                                tr("Candidate shortcuts"),
+                                tr("Keys used to pick a numbered candidate directly from the popup"),
                                 segmented_shell(p)
                                     .child(segment_item(
                                         "seg-pick-fn",
@@ -2088,7 +2252,10 @@ impl AraglyphApp {
                             )),
                     ),
             )
-            .child(v_flex().child(section_label("OPTIONAL TYPING FEATURES", p)).child(assistance))
+            .child(v_flex().child(section_label("OPTIONAL TYPING FEATURES", p))
+                .child(self.desktop_setting("AiSuggestions","AI suggestions",
+                    if language::installed() {"Review word choices locally after a pause. Keep typing to cancel."} else {"Requires the optional Language Pack. Regular suggestions still work."},p,cx))
+                .child(div().h(px(8.))).child(assistance))
             .child(
                 v_flex()
                     .child(section_label("SMART PROTECTION & PERSONALIZATION", p))
@@ -2097,8 +2264,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-arabic-punct",
                                 AppIcon::Sparkles,
-                                "Arabic punctuation",
-                                "Convert ?, , and ; to Arabic ؟ ، ؛ while typing Arabic (keeps English punctuation for Latin words)",
+                                tr("Arabic punctuation"),
+                                tr("Convert ?, , and ; to Arabic ؟ ، ؛ while typing Arabic (keeps English punctuation for Latin words)"),
                                 Switch::new("sw-arabic-punct")
                                     .checked(ar_punct)
                                     .on_change(cx.listener(|_, checked: &bool, _, cx| {
@@ -2111,8 +2278,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-smart",
                                 AppIcon::ShieldCheck,
-                                "Protect addresses and paths",
-                                "Keep URLs (http:, www.), email addresses (@), and file paths (\\) in Latin",
+                                tr("Protect addresses and paths"),
+                                tr("Keep URLs (http:, www.), email addresses (@), and file paths (\\) in Latin"),
                                 Switch::new("sw-smart")
                                     .checked(smart_on)
                                     .on_change(cx.listener(|_, checked: &bool, _, cx| {
@@ -2125,8 +2292,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-personal",
                                 AppIcon::BookOpen,
-                                "Personal vocabulary",
-                                "Prioritize your custom dictionary and learned choices above default candidates",
+                                tr("Personal vocabulary"),
+                                tr("Prioritize your custom dictionary and learned choices above default candidates"),
                                 Switch::new("sw-personal")
                                     .checked(personal_on)
                                     .on_change(cx.listener(|_, checked: &bool, _, cx| {
@@ -2139,8 +2306,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-learn",
                                 AppIcon::Sparkles,
-                                "Learn explicit selections",
-                                "Remember candidates you pick via shortcut or click (off by default, local only)",
+                                tr("Learn explicit selections"),
+                                tr("Remember candidates you pick via shortcut or click (off by default, local only)"),
                                 Switch::new("sw-learn")
                                     .checked(learn_on)
                                     .on_change(cx.listener(|_, checked: &bool, _, cx| {
@@ -2153,7 +2320,7 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-clear-learned",
                                 AppIcon::Trash,
-                                "Clear learned choices",
+                                tr("Clear learned choices"),
                                 format!(
                                     "{} learned {} stored locally · custom entries are preserved",
                                     self.learned_word_count,
@@ -2163,7 +2330,7 @@ impl AraglyphApp {
                                     .small()
                                     .danger()
                                     .outline()
-                                    .label("Reset...")
+                                    .label(tr("Reset..."))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_clear_learned(window, cx);
                                     })),
@@ -2176,7 +2343,7 @@ impl AraglyphApp {
     fn render_vocabulary_page(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let backup_ready = vocab::has_local_backup();
         let backup_desc = vocab::local_backup_summary().unwrap_or_else(|| {
-            "Enable Automatic local backup on the Typing page to keep a recovery copy before changes.".into()
+            tr("Enable Automatic local backup on the Typing page to keep a recovery copy before changes.").into()
         });
         v_flex()
             .w_full()
@@ -2193,25 +2360,25 @@ impl AraglyphApp {
                             .items_center()
                             .gap(px(6.))
                             .child(status_pill(
-                                format!("{} words", self.custom_word_count),
+                                if crate::ui::locale::arabic(){format!("{} كلمة", self.custom_word_count)}else{format!("{} words", self.custom_word_count)},
                                 Tone::Accent,
                                 Some(AppIcon::BookOpen),
                                 p,
                             ))
                             .child(status_pill(
-                                format!("{} shortcuts", self.shortcut_count),
+                                if crate::ui::locale::arabic(){format!("{} اختصار", self.shortcut_count)}else{format!("{} shortcuts", self.shortcut_count)},
                                 Tone::Neutral,
                                 None,
                                 p,
                             ))
                             .child(status_pill(
-                                format!("{} learned", self.learned_word_count),
+                                if crate::ui::locale::arabic(){format!("{} اختيار محفوظ", self.learned_word_count)}else{format!("{} learned", self.learned_word_count)},
                                 Tone::Neutral,
                                 None,
                                 p,
                             ))
                             .when(self.vocab_dirty, |el| {
-                                el.child(status_pill("Unsaved", Tone::Warning, None, p))
+                                el.child(status_pill(tr("Unsaved"), Tone::Warning, None, p))
                             }),
                     )
                     .child(
@@ -2224,7 +2391,7 @@ impl AraglyphApp {
                                     .danger()
                                     .outline()
                                     .icon(AppIcon::Trash)
-                                    .label("Reset Learned")
+                                    .label(tr("Reset Learned"))
                                     .disabled(self.learned_word_count == 0)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_clear_learned(window, cx);
@@ -2234,7 +2401,7 @@ impl AraglyphApp {
                                 Button::new("btn-vocab-import")
                                     .small()
                                     .icon(AppIcon::Upload)
-                                    .label("Import")
+                                    .label(tr("Import"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_import(true, window, cx);
                                     })),
@@ -2243,7 +2410,7 @@ impl AraglyphApp {
                                 Button::new("btn-vocab-export")
                                     .small()
                                     .icon(AppIcon::Download)
-                                    .label("Export")
+                                    .label(tr("Export"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_export(true, window, cx);
                                     })),
@@ -2253,7 +2420,7 @@ impl AraglyphApp {
                                     .small()
                                     .primary()
                                     .icon(AppIcon::Save)
-                                    .label("Save Changes")
+                                    .label(tr("Save Changes"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_vocabulary(window, cx);
                                     })),
@@ -2263,11 +2430,11 @@ impl AraglyphApp {
             .child(card_group(p).child(setting_row(
                 "restore-previous",
                 AppIcon::Save,
-                "Automatic local backup",
+                tr("Automatic local backup"),
                 backup_desc,
                 Button::new("restore-local")
                     .small()
-                    .label("Restore previous")
+                    .label(tr("Restore previous"))
                     .disabled(self.vocab_dirty || !backup_ready)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_restore_previous(window, cx);
@@ -2296,7 +2463,7 @@ impl AraglyphApp {
                             Button::new("btn-vocab-add")
                                 .small()
                                 .icon(AppIcon::Plus)
-                                .label("Add")
+                                .label(tr("Add"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.quick_add_vocabulary(window, cx);
                                 })),
@@ -2328,7 +2495,7 @@ impl AraglyphApp {
                             .pt(px(6.))
                             .text_size(px(11.5))
                             .text_color(hsla(p.text_subtle))
-                            .child("Stored privately in %LOCALAPPDATA%\\Araglyph\\vocabulary.tsv · Press Ctrl + S to save."),
+                            .child(tr("Stored privately in %LOCALAPPDATA%\\Araglyph\\vocabulary.tsv · Press Ctrl + S to save.")),
                     ),
             )
     }
@@ -2353,11 +2520,25 @@ impl AraglyphApp {
                     .items_center()
                     .gap(px(6.))
                     .child(kbd_cap("Ctrl", false, p))
-                    .child(div().text_size(px(11.)).text_color(hsla(p.text_subtle)).child("+"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_subtle))
+                            .child("+"),
+                    )
                     .child(kbd_cap("Alt", false, p))
-                    .child(div().text_size(px(11.)).text_color(hsla(p.text_subtle)).child("+"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_subtle))
+                            .child("+"),
+                    )
                     .child(kbd_cap(
-                        if is_capturing { "Press A–Z".to_owned() } else { letter },
+                        if is_capturing {
+                            tr("Press A–Z").to_owned()
+                        } else {
+                            letter
+                        },
                         true,
                         p,
                     ))
@@ -2369,7 +2550,11 @@ impl AraglyphApp {
                             } else {
                                 ButtonVariant::Secondary
                             })
-                            .label(if is_capturing { "Cancel" } else { "Rebind" })
+                            .label(if is_capturing {
+                                tr("Cancel")
+                            } else {
+                                tr("Rebind")
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.capturing_shortcut == Some(key) {
                                     this.capturing_shortcut = None;
@@ -2385,7 +2570,7 @@ impl AraglyphApp {
                             .xsmall()
                             .ghost()
                             .icon(AppIcon::RotateCw)
-                            .tooltip("Cycle to next unused letter")
+                            .tooltip(tr("Cycle to next unused letter"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.cycle_shortcut_letter(key, def, window, cx);
                             })),
@@ -2431,7 +2616,7 @@ impl AraglyphApp {
                         div()
                             .text_size(px(12.))
                             .text_color(hsla(p.text_muted))
-                            .child("Click Rebind and press any letter A–Z (or Esc to cancel). Press Ctrl + Alt + F10 in any app to pause/resume per-app typing. Windows handles Alt + Shift and Win + Space natively."),
+                            .child(tr("Click Rebind and press any letter A–Z (or Esc to cancel). Press Ctrl + Alt + F10 in any app to pause/resume per-app typing. Windows handles Alt + Shift and Win + Space natively.")),
                     ),
             )
     }
@@ -2461,8 +2646,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-on",
                                 AppIcon::Eye,
-                                "Show floating indicator",
-                                "Display a focus-preserving language pill showing ENG / ARAG / ARA",
+                                tr("Show floating indicator"),
+                                tr("Display a focus-preserving language pill showing ENG / ARAG / ARA"),
                                 Switch::new("sw-ind-on")
                                     .checked(ind_on)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -2476,8 +2661,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-top",
                                 AppIcon::Pin,
-                                "Always on top",
-                                "Keep the floating pill visible above other desktop windows",
+                                tr("Always on top"),
+                                tr("Keep the floating pill visible above other desktop windows"),
                                 Switch::new("sw-ind-top")
                                     .checked(top_on)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -2491,8 +2676,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-hide",
                                 AppIcon::EyeOff,
-                                "Hide during inactivity",
-                                "Automatically fade out after 8 seconds with no keyboard or mouse input",
+                                tr("Hide during inactivity"),
+                                tr("Automatically fade out after 8 seconds with no keyboard or mouse input"),
                                 Switch::new("sw-ind-hide")
                                     .checked(hide_on)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -2512,8 +2697,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-size",
                                 AppIcon::Maximize,
-                                "Scale",
-                                "Adjust floating badge size from 75% to 175%",
+                                tr("Scale"),
+                                tr("Adjust floating badge size from 75% to 175%"),
                                 h_flex()
                                     .items_center()
                                     .gap(px(10.))
@@ -2525,8 +2710,8 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-opacity",
                                 AppIcon::Layers,
-                                "Opacity",
-                                "Adjust badge translucency from 40% to 100%",
+                                tr("Opacity"),
+                                tr("Adjust badge translucency from 40% to 100%"),
                                 h_flex()
                                     .items_center()
                                     .gap(px(10.))
@@ -2538,7 +2723,7 @@ impl AraglyphApp {
                             .child(setting_row(
                                 "row-ind-pos",
                                 AppIcon::RotateCw,
-                                "Reset position",
+                                tr("Reset position"),
                                 format!(
                                     "Current coordinates: ({}, {}) · restores default (80, 80)",
                                     number("PosX", 80),
@@ -2546,13 +2731,13 @@ impl AraglyphApp {
                                 ),
                                 Button::new("btn-ind-reset")
                                     .small()
-                                    .label("Reset")
+                                    .label(tr("Reset"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let _ = set("PosX", 80);
                                         let _ = set("PosY", 80);
                                         this.sync_badge();
                                         window.push_notification(
-                                            Notification::info("Indicator position reset to (80, 80)."),
+                                            Notification::info(tr("Indicator position reset to (80, 80).")),
                                             cx,
                                         );
                                         cx.notify();
@@ -2561,6 +2746,108 @@ impl AraglyphApp {
                             )),
                     ),
             )
+    }
+
+    fn desktop_setting(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        desc: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        card_group(p).child(setting_row(
+            key,
+            AppIcon::Settings,
+            title,
+            desc,
+            Switch::new(match key {
+                "AiSuggestions" => "ai-suggestions",
+                "TashkeelTool" => "show-tashkeel",
+                _ => "auto-install",
+            })
+            .checked(number(key, 0) == 1)
+            .on_change(cx.listener(move |_, checked: &bool, window, cx| {
+                if let Err(error) = araglyph::config::set_desktop(key, *checked) {
+                    window.push_notification(Notification::error(error.message()), cx);
+                } else if key == "AiSuggestions" {
+                    let on = *checked;
+                    std::thread::spawn(move || {
+                        if on {
+                            araglyph::ai_worker::ensure_started();
+                        } else {
+                            araglyph::ai_worker::stop_worker();
+                        }
+                    });
+                }
+                cx.notify();
+            })),
+            p,
+        ))
+    }
+    fn run_tool(&mut self, task: Task, cx: &mut Context<Self>) {
+        if self.tool_busy {
+            return;
+        }
+        let text = self.tool_input.read(cx).value().to_string();
+        self.tool_busy = true;
+        self.tool_result.clear();
+        self.tool_error = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let text_snapshot = text.clone();
+            let answer = cx
+                .background_executor()
+                .spawn(async move { language::run(task, &text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.tool_busy = false;
+                if this.tool_input.read(cx).value().to_string() == text_snapshot {
+                    this.tool_error = answer.is_err();
+                    this.tool_result = answer.unwrap_or_else(|msg| tr(msg).to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_tools_page(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = language::installed();
+        let mut controls = h_flex().flex_wrap().gap(px(8.));
+        for (index, task) in Task::ALL.into_iter().enumerate() {
+            if task == Task::Tashkeel && number("TashkeelTool", 0) != 1 {
+                continue;
+            }
+            controls = controls.child(
+                Button::new(("language-action", index))
+                    .small()
+                    .label(tr(task.label()))
+                    .disabled(self.tool_busy || (task != Task::Reverse && !ready))
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_tool(task, cx))),
+            );
+        }
+        v_flex().w_full().gap(px(14.))
+            .child(status_pill(if ready {tr("Offline AI ready")} else {tr("Arabic to Franco is ready")},Tone::Success,None,p))
+            .when(!ready,|el|el.child(div().text_size(px(13.)).child(tr("For translation, grammar and writing, install the separate Araglyph Language Pack (2.5 GB)."))))
+            .child(div().h(px(138.)).w_full().child(Textarea::new(&self.tool_input).h_full()))
+            .child(controls)
+            .child(h_flex().justify_between().items_center()
+                .child(section_label(if self.tool_busy {tr("Working offline…")} else {tr("Result")},p))
+                .child(Button::new("copy-language-result").small().label(tr("Copy result"))
+                    .disabled(self.tool_error || self.tool_result.is_empty())
+                    .on_click(cx.listener(|this,_,window,cx|{
+                        if let Some(hwnd)=window_hwnd(window) {
+                            if let Err(e)=app::copy(hwnd,&this.tool_result) {
+                                window.push_notification(Notification::error(e.message()),cx);
+                            }
+                        }
+                    }))))
+            .child(card_group(p).child(div().min_h(px(100.)).p(px(14.)).text_size(px(16.))
+                .text_color(hsla(if self.tool_error {p.warning}else{p.text})).child(self.tool_result.clone())))
+            .child(div().text_size(px(12.)).text_color(hsla(p.text_muted))
+                .child(tr("Only text entered here is processed. Review AI suggestions before using them.")))
+            .child(self.desktop_setting("TashkeelTool","Show Tashkeel option","Adds a button for vowel marks here only. Normal typing stays unchanged.",p,cx))
     }
 
     fn render_diagnostics_page(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2581,7 +2868,11 @@ impl AraglyphApp {
                 if idx > 0 {
                     health_card = health_card.child(row_divider(p));
                 }
-                let tone = if item.ok { Tone::Success } else { Tone::Warning };
+                let tone = if item.ok {
+                    Tone::Success
+                } else {
+                    Tone::Warning
+                };
                 let icon = if item.ok {
                     AppIcon::CircleCheck
                 } else {
@@ -2611,44 +2902,51 @@ impl AraglyphApp {
                     .gap(px(8.))
                     .text_size(px(13.))
                     .text_color(hsla(p.text_muted))
-                    .child("Inspecting engine integrity, COM registrations, and TSF profiles..."),
+                    .child(tr(
+                        "Inspecting engine integrity, COM registrations, and TSF profiles...",
+                    )),
             );
         }
 
         let (update_desc, update_pill, release_open_url) = if self.update_checking {
             (
-                "Checking GitHub Releases manually...".to_owned(),
-                Some(("Checking...", Tone::Accent)),
+                tr("Checking GitHub Releases manually...").to_owned(),
+                Some((tr("Checking..."), Tone::Accent)),
                 RELEASES_URL.to_owned(),
             )
         } else {
             match &self.update_result {
                 None => (
-                    "Manually check GitHub Releases for a newer version. Typing stays 100% offline with zero background requests.".to_owned(),
+                    tr("Manually check GitHub Releases for a newer version. Typing stays 100% offline with zero background requests.").to_owned(),
                     None,
                     RELEASES_URL.to_owned(),
                 ),
                 Some(UpdateResult::UpToDate { latest }) => (
                     format!("You are running the latest published release ({latest})."),
-                    Some(("Up to date", Tone::Success)),
+                    Some((tr("Up to date"), Tone::Success)),
                     RELEASES_URL.to_owned(),
                 ),
                 Some(UpdateResult::Available { latest, url }) => (
                     format!("Version {latest} is available on GitHub Releases. Click Open Releases to download manually."),
-                    Some(("Update available", Tone::Accent)),
+                    Some((tr("Update available"), Tone::Accent)),
                     url.clone(),
+                ),
+                Some(UpdateResult::InstallerStarted) => (
+                    tr("Verified installer started.").into(),
+                    None,
+                    RELEASES_URL.to_owned(),
                 ),
                 Some(UpdateResult::NotPublished) => (
                     format!(
                         "No GitHub release is published yet for this repository (installed: v{}).",
                         env!("CARGO_PKG_VERSION")
                     ),
-                    Some(("No release yet", Tone::Neutral)),
+                    Some((tr("No release yet"), Tone::Neutral)),
                     RELEASES_URL.to_owned(),
                 ),
                 Some(UpdateResult::Error(msg)) => (
                     format!("{msg} Typing remains completely offline."),
-                    Some(("Check failed", Tone::Warning)),
+                    Some((tr("Check failed"), Tone::Warning)),
                     RELEASES_URL.to_owned(),
                 ),
             }
@@ -2672,7 +2970,7 @@ impl AraglyphApp {
                         Button::new("btn-check-updates")
                             .small()
                             .primary()
-                            .label("Check for updates")
+                            .label(tr("Check for updates"))
                             .loading(self.update_checking)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.check_updates_async(cx);
@@ -2682,13 +2980,14 @@ impl AraglyphApp {
                         Button::new("open-release")
                             .small()
                             .ghost()
-                            .label("Open Releases")
+                            .label(tr("Open Releases"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.open_url(&release_open_url);
                             })),
                     ),
                 p,
             )))
+            .child(self.desktop_setting("InstallOnCheck","Install updates automatically","When you check for updates, install verified immutable releases after Windows approval. Save vocabulary changes first.",p,cx))
             // Actions bar
             .child(
                 h_flex()
@@ -2698,11 +2997,11 @@ impl AraglyphApp {
                     .gap(px(8.))
                     .child(status_pill(
                         if self.repair_running {
-                            "Running Verification..."
+                            tr("Running Verification...")
                         } else if self.diag_loading {
-                            "Refreshing..."
+                            tr("Refreshing...")
                         } else {
-                            "Read-Only Local Checks"
+                            tr("Read-Only Local Checks")
                         },
                         if self.repair_running {
                             Tone::Accent
@@ -2720,7 +3019,7 @@ impl AraglyphApp {
                                 Button::new("btn-diag-copy")
                                     .small()
                                     .icon(AppIcon::Copy)
-                                    .label("Copy Report")
+                                    .label(tr("Copy Report"))
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         let hwnd = window_hwnd(window).unwrap_or(HWND::default());
                                         match app::copy(hwnd, &raw_for_copy.replace('\n', "\r\n")) {
@@ -2729,7 +3028,7 @@ impl AraglyphApp {
                                                 cx,
                                             ),
                                             Err(e) => window.push_notification(
-                                                Notification::error(e.message()).title("Copy Failed"),
+                                                Notification::error(e.message()).title(tr("Copy Failed")),
                                                 cx,
                                             ),
                                         }
@@ -2739,7 +3038,7 @@ impl AraglyphApp {
                                 Button::new("btn-diag-refresh")
                                     .small()
                                     .icon(AppIcon::RefreshCw)
-                                    .label("Refresh")
+                                    .label(tr("Refresh"))
                                     .loading(self.diag_loading)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_engine_async(cx);
@@ -2751,7 +3050,7 @@ impl AraglyphApp {
                                     .small()
                                     .primary()
                                     .icon(AppIcon::Wrench)
-                                    .label("Repair Araglyph")
+                                    .label(tr("Repair Araglyph"))
                                     .loading(self.repair_running)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_repair(window, cx);
@@ -2806,6 +3105,7 @@ impl Render for AraglyphApp {
             Page::Shortcuts => self.render_shortcuts_page(p, cx).into_any_element(),
             Page::Indicator => self.render_indicator_page(p, cx).into_any_element(),
             Page::Diagnostics => self.render_diagnostics_page(p, cx).into_any_element(),
+            Page::Tools => self.render_tools_page(p, cx).into_any_element(),
         };
 
         v_flex()
@@ -2821,6 +3121,7 @@ impl Render for AraglyphApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when(crate::ui::locale::arabic(), |row| row.flex_row_reverse())
                     .child(self.render_sidebar(p, cx))
                     .child(
                         div()
@@ -2844,13 +3145,19 @@ impl Render for AraglyphApp {
                                                     .text_size(px(metrics::FONT_SIZE_TITLE))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(hsla(p.text))
-                                                    .child(self.page.title()),
+                                                    .when(crate::ui::locale::arabic(), |t| {
+                                                        t.text_right()
+                                                    })
+                                                    .child(tr(self.page.title())),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(hsla(p.text_muted))
-                                                    .child(self.page.subtitle()),
+                                                    .when(crate::ui::locale::arabic(), |t| {
+                                                        t.text_right()
+                                                    })
+                                                    .child(tr(self.page.subtitle())),
                                             ),
                                     )
                                     .child(page_content),

@@ -283,6 +283,17 @@ fn list_paused_raw() -> Vec<String> {
     out
 }
 
+// Device-specific choices stay outside portable vocabulary/backup files.
+pub fn set_desktop(name: &str, on: bool) -> Result<()> {
+    if !matches!(
+        name,
+        "ArabicUI" | "InstallOnCheck" | "TashkeelTool" | "AiSuggestions"
+    ) {
+        return Err(E_INVALIDARG.into());
+    }
+    store(name, u32::from(on))
+}
+
 pub fn set(name: &str, v: u32) -> Result<()> {
     if !(v <= 1 && FEATURES.iter().any(|row| row.0 == name))
         && !OPTIONS

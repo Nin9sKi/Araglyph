@@ -1,6 +1,6 @@
 # Windows Compatibility
 
-Araglyph targets 64-bit Windows 10 (1809 / build 17763+) and Windows 11 with both 32-bit and 64-bit native TSF text services (`araglyph32-030.dll` and `araglyph64-030.dll`). The installer bundles all dictionaries and context data locally with zero dependency on Microsoft Maren or pre-installed Arabic language packs.
+Araglyph targets 64-bit Windows 10 (1809 / build 17763+) and Windows 11 with both 32-bit and 64-bit native TSF text services (`araglyph32-042.dll` and `araglyph64-042.dll`). The base installer bundles all dictionaries, frequency data, and context data locally with zero dependency on Microsoft Maren or pre-installed Arabic language packs. The optional Language Pack adds a 64-bit local CPU AI helper usable from both 32-bit and 64-bit apps.
 
 | Environment | Coverage |
 | --- | --- |

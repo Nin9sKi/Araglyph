@@ -4,6 +4,9 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/araglyph.ico");
     println!("cargo:rerun-if-changed=data/lexicon.tsv");
     println!("cargo:rerun-if-changed=data/bigrams.tsv");
+    println!("cargo:rerun-if-changed=data/arabic-frequency.tsv");
+    let version = env!("CARGO_PKG_VERSION");
+    let version_numbers = version.replace('.', ",");
     println!("cargo:rerun-if-changed=src/bin/araglyph.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
@@ -18,7 +21,10 @@ fn main() {
     for (stem, description) in [
         ("araglyph.dll", "Araglyph Text Service"),
         ("araglyph-check.exe", "Araglyph Engine Verification"),
-        ("Araglyph.exe", "Araglyph — Native Franco Arabic Transliteration"),
+        (
+            "Araglyph.exe",
+            "Araglyph — Native Franco Arabic Transliteration",
+        ),
         ("araglyph-helper.exe", "Araglyph Setup Helper"),
         ("araglyph-probe.exe", "Araglyph Activation Check"),
     ] {
@@ -44,8 +50,8 @@ fn main() {
                 r#"
 1 ICON "{path}"
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION {version_numbers},0
+PRODUCTVERSION {version_numbers},0
 FILEOS 0x40004
 FILETYPE {kind}
 BEGIN
@@ -56,8 +62,8 @@ BEGIN
    VALUE "CompanyName", "I.Y. (Nin9sKi)"
    VALUE "FileDescription", "{description}"
    VALUE "ProductName", "Araglyph"
-   VALUE "FileVersion", "0.3.0.0"
-   VALUE "ProductVersion", "0.3.0"
+   VALUE "FileVersion", "{version}.0"
+   VALUE "ProductVersion", "{version}"
    VALUE "OriginalFilename", "{stem}"
    VALUE "LegalCopyright", "Copyright (c) 2026 I.Y. (Nin9sKi). All rights reserved."
   END

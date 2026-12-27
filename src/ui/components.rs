@@ -2,6 +2,7 @@
 //! Keeps visual spacing, typography, states, and previews consistent across
 //! every page without bloated cards or visual clutter.
 
+use crate::ui::locale::{arabic, local};
 use crate::ui::{
     assets::AppIcon,
     theme::{hsla, hsla_alpha},
@@ -31,7 +32,7 @@ pub fn section_label(title: impl Into<SharedString>, p: Palette) -> Div {
         .text_color(hsla(p.text_subtle))
         .pl(px(4.))
         .pb(px(6.))
-        .child(title.into())
+        .child(local(title.into()))
 }
 
 /// Grouped surface panel with rounded corners and subtle 1px hairline border.
@@ -64,6 +65,7 @@ pub fn setting_row(
         .id(id)
         .w_full()
         .min_h(px(52.))
+        .when(arabic(), |row| row.flex_row_reverse())
         .px(px(14.))
         .py(px(10.))
         .items_center()
@@ -76,6 +78,7 @@ pub fn setting_row(
                 .min_w_0()
                 .items_center()
                 .gap(px(11.))
+                .when(arabic(), |row| row.flex_row_reverse())
                 .child(
                     div()
                         .size(px(30.))
@@ -99,17 +102,25 @@ pub fn setting_row(
                                 .text_size(px(metrics::FONT_SIZE_BODY))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(hsla(p.text))
-                                .child(title.into()),
+                                .when(arabic(), |t| t.text_right())
+                                .child(local(title.into())),
                         )
                         .child(
                             div()
                                 .text_size(px(metrics::FONT_SIZE_CAPTION))
                                 .text_color(hsla(p.text_muted))
-                                .child(description.into()),
+                                .when(arabic(), |t| t.text_right())
+                                .child(local(description.into())),
                         ),
                 ),
         )
-        .child(h_flex().flex_shrink_0().items_center().gap(px(8.)).child(control))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .child(control),
+        )
 }
 
 /// Semantic pill badge with optional leading status dot or icon.
@@ -161,7 +172,7 @@ pub fn status_pill(
     } else {
         pill = pill.child(div().size(px(6.)).rounded_full().bg(fg));
     }
-    pill.child(label.into())
+    pill.child(local(label.into()))
 }
 
 /// Crisp keyboard shortcut keycap pill.
@@ -197,7 +208,11 @@ pub fn segment_item(
     p: Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let fg = if selected { hsla(p.accent) } else { hsla(p.text_muted) };
+    let fg = if selected {
+        hsla(p.accent)
+    } else {
+        hsla(p.text_muted)
+    };
     let mut el = h_flex()
         .id(id)
         .px(px(10.))
@@ -224,12 +239,15 @@ pub fn segment_item(
         el = el
             .border_1()
             .border_color(gpui::transparent_black())
-            .hover(move |s| s.bg(hsla_alpha(p.surface_hover, 0.8)).text_color(hsla(p.text)));
+            .hover(move |s| {
+                s.bg(hsla_alpha(p.surface_hover, 0.8))
+                    .text_color(hsla(p.text))
+            });
     }
     if let Some(ic) = icon {
         el = el.child(Icon::new(ic).size(px(13.)).text_color(fg));
     }
-    el.child(label.into()).into_any_element()
+    el.child(local(label.into())).into_any_element()
 }
 
 /// Container around `segment_item` controls.
@@ -251,7 +269,11 @@ pub fn segmented_shell(p: Palette) -> Div {
 /// - Crisp baseline alignment, balanced spacing, and zero gradients, shadows, or decorative effects.
 pub fn brand_wordmark(cap_px: f32, p: Palette) -> Div {
     let cyan = Rgb(0x00D8F0);
-    let tail_color = if p.is_dark { Rgb(0xFFFFFF) } else { Rgb(0x202020) };
+    let tail_color = if p.is_dark {
+        Rgb(0xFFFFFF)
+    } else {
+        Rgb(0x202020)
+    };
     let small_px = (cap_px * 0.42).max(11.0);
     // Align Segoe UI baselines cleanly (descender space on the smaller lowercase letters sits
     // slightly below the uppercase 'A' cap baseline when using flex-end).
@@ -298,7 +320,11 @@ pub fn candidate_popup_preview(
         ("أزيك", false),
     ];
     let horizontal = araglyph::config::enabled("Horizontal");
-    let show_n = if horizontal { 3 } else { (count as usize).clamp(3, 5) };
+    let show_n = if horizontal {
+        3
+    } else {
+        (count as usize).clamp(3, 5)
+    };
     let samples = &all_samples[..show_n];
     let key_label = |i: usize| {
         if pick_mode == 1 {
@@ -321,7 +347,9 @@ pub fn candidate_popup_preview(
         list = list.opacity(0.45);
     }
 
-    let mut rows = if horizontal { h_flex() } else { v_flex() }.w_full().gap(px(2.));
+    let mut rows = if horizontal { h_flex() } else { v_flex() }
+        .w_full()
+        .gap(px(2.));
     for (i, &(arabic, selected)) in samples.iter().enumerate() {
         let row_bg = if selected {
             hsla(p.popup_selected)
@@ -456,7 +484,11 @@ pub fn candidate_popup_preview(
                 .items_start()
                 .gap(px(6.))
                 .child(status_pill(
-                    if enabled { "Live Candidate Preview" } else { "Suggestions Hidden" },
+                    if enabled {
+                        "Live Candidate Preview"
+                    } else {
+                        "Suggestions Hidden"
+                    },
                     if enabled { Tone::Accent } else { Tone::Neutral },
                     Some(AppIcon::Sparkles),
                     p,

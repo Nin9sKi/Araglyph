@@ -9,13 +9,13 @@
 
 #[path = "../app.rs"]
 mod app;
+#[path = "../language.rs"]
+mod language;
 #[path = "../ui/mod.rs"]
 mod ui;
 
 use araglyph::design::metrics;
-use gpui::{
-    AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
 use std::{
     sync::{Arc, Mutex},
@@ -42,8 +42,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("");
     let smoke = mode == "--smoke";
+    ui::locale::set_arabic(araglyph::config::number("ArabicUI", 0) == 1);
     let start_tray = mode == "--tray";
 
+    if mode == "--exit" {
+        araglyph::ai_worker::stop_worker();
+    }
     if !smoke && handle_existing_instance(mode) {
         unsafe { CoUninitialize() };
         return;
@@ -101,16 +105,19 @@ fn main() {
                 return;
             };
             if smoke {
-                // Exercise all six settings pages on the real Direct3D 11 / GPUI renderer.
-                for page in Page::ALL {
-                    let _ = handle.update(cx, |root, _window, cx| {
-                        if let Ok(view) = root.view().clone().downcast::<AraglyphApp>() {
-                            view.update(cx, |this, cx| this.set_page(page, cx));
-                        }
-                    });
-                    cx.background_executor()
-                        .timer(Duration::from_millis(90))
-                        .await;
+                // Exercise each settings page in both languages without changing preferences.
+                for arabic in [false, true] {
+                    ui::locale::set_arabic(arabic);
+                    for page in Page::ALL {
+                        let _ = handle.update(cx, |root, _window, cx| {
+                            if let Ok(view) = root.view().clone().downcast::<AraglyphApp>() {
+                                view.update(cx, |this, cx| this.set_page(page, cx));
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(90))
+                            .await;
+                    }
                 }
                 let _ = handle.update(cx, |_, window, cx| {
                     window.remove_window();

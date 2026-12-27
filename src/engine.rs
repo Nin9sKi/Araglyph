@@ -9,6 +9,8 @@
 //! 5. Context-aware Arabic bigram reranking (`data/bigrams.tsv`).
 
 mod assist;
+mod attested;
+mod reverse;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -167,7 +169,90 @@ impl Engine {
         results
     }
 
+    pub(crate) fn protect_first(&self, raw: &str, first: &str, history: &str) -> bool {
+        let key = raw.to_ascii_lowercase();
+        if key
+            .as_bytes()
+            .windows(3)
+            .any(|v| v[0] == v[1] && v[1] == v[2])
+            || laughter(&key).is_some()
+        {
+            return true;
+        }
+        if !history.is_empty()
+            && self.data.bigrams.contains_key(&(
+                history
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or_default()
+                    .to_owned(),
+                first.to_owned(),
+            ))
+        {
+            return true;
+        }
+        if let Some(entries) = self.data.exact_ci.get(&key) {
+            // Multiple competing meanings (e.g. el3alam -> العالم/العلم, elgama3a -> الجماعة/الجامعة,
+            // el7al -> الحل/الحال) stay open for local AI context ranking unless explicitly pinned.
+            return entries.len() == 1 || entries.iter().any(|e| e.score >= 114);
+        }
+        ["al", "el"].iter().any(|prefix| {
+            key.strip_prefix(prefix).is_some_and(|stem| {
+                self.data
+                    .exact_ci
+                    .get(stem)
+                    .is_some_and(|v| v.len() == 1 || v.iter().any(|e| e.score >= 114))
+            })
+        })
+    }
+
     fn query_single_word(&self, raw: &str, prev_arabic: Option<&str>, limit: usize) -> Vec<String> {
+        let key = raw.to_ascii_lowercase();
+        if let Some(n) = laughter(&key) {
+            let mut values = vec![
+                "ه".repeat(n),
+                "ه".repeat(key.len()),
+                "ها".repeat(key.len() / 2),
+                "ههههه".to_string(),
+            ];
+            let mut seen = HashSet::new();
+            values.retain(|v| seen.insert(v.clone()));
+            values.truncate(limit);
+            return values;
+        }
+        // Keep the expressive spelling, the ordinary word, and the full-length
+        // stretch. Reduce only a trailing run with a known shorter spelling.
+        if let Some(last) = key.chars().last().filter(char::is_ascii_alphabetic) {
+            let stem = key.trim_end_matches(last);
+            let run = key.len() - stem.len();
+            if !stem.is_empty() && run >= 4 {
+                for kept in [1, 2] {
+                    let base = &key[..stem.len() + kept];
+                    if !self.data.exact_ci.contains_key(base) {
+                        continue;
+                    }
+                    let mut values = self.query_single_word(base, prev_arabic, limit.max(2));
+                    let Some(word) = values.first() else { break };
+                    let Some(end) = word.chars().last() else {
+                        break;
+                    };
+                    let repeat = match end {
+                        'ى' => 'ي',
+                        'ة' | 'ه' if last == 'a' => 'ا',
+                        c if ('ء'..='ي').contains(&c) => c,
+                        _ => break,
+                    };
+                    let full = format!("{word}{}", repeat.to_string().repeat(run - kept));
+                    let short = format!("{word}{}", repeat.to_string().repeat((run - kept).min(6)));
+                    if full != short {
+                        values.insert(1, full)
+                    }
+                    values.insert(0, short);
+                    values.truncate(limit);
+                    return values;
+                }
+            }
+        }
         // Pure multi-digit numbers (e.g., 123, 2026) -> Arabic-Indic + Western numerals
         if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_digit()) {
             let mut out = Vec::new();
@@ -212,6 +297,34 @@ impl Engine {
             }
         }
 
+        let exact = !scores.is_empty();
+        // Stretched chat vowels and emphatic letters must not drown out a known spelling.
+        if !exact
+            && lower_norm
+                .as_bytes()
+                .windows(3)
+                .any(|t| t[0].is_ascii_alphabetic() && t[0] == t[1] && t[1] == t[2])
+        {
+            for max_run in [2, 1] {
+                let mut last = None;
+                let mut run = 0;
+                let collapsed: String = lower_norm
+                    .chars()
+                    .filter(|&c| {
+                        run = if Some(c) == last { run + 1 } else { 1 };
+                        last = Some(c);
+                        !c.is_ascii_alphabetic() || run <= max_run
+                    })
+                    .collect();
+                if let Some(hits) = self.data.exact_ci.get(&collapsed) {
+                    for h in hits {
+                        add_score(&mut scores, h.arabic.clone(), h.score + 210);
+                    }
+                    break;
+                }
+            }
+        }
+
         // 3. Phonetic skeleton & fuzzy spelling variation matching
         let query_skel = phonetic_key(&lower_norm);
         if let Some(hits) = self.data.skeleton.get(&query_skel) {
@@ -247,14 +360,66 @@ impl Engine {
         }
 
         // 6. Weighted phonetic beam-search transducer (handles ALL unseen words, slang & names)
-        let need_beam =
-            scores.len() < limit.min(4) || scores.values().copied().max().unwrap_or(0) < 220;
-        if need_beam {
-            let beam = transliterate_beam(&lower_norm, limit.max(6));
-            for (rank, (arabic, bscore)) in beam.into_iter().enumerate() {
-                let adjusted = 100 + bscore - (rank as i32) * 8;
-                add_score(&mut scores, arabic, adjusted);
+        // Score the same alternatives regardless of popup size. Absolute beam scores
+        // grow with input length, so compare the distance from the best path instead.
+        let mut extras = Vec::new();
+        if !exact || scores.len() < limit {
+            let beam = transliterate_beam(&lower_norm, 88);
+            // Egyptian speakers often use a single o for long و in passive
+            // participles (ma7doda, mafto7a). Keep both readings for ambiguous forms.
+            let bare = lower_norm
+                .strip_prefix("el")
+                .or_else(|| lower_norm.strip_prefix("al"))
+                .unwrap_or(&lower_norm);
+            let passive = bare.starts_with('m')
+                && bare.len() >= 5
+                && bare
+                    .rfind(['o', 'u'])
+                    .is_some_and(|i| i >= 3 && (1..=3).contains(&(bare.len() - i - 1)));
+            let best = beam.first().map_or(0, |entry| entry.1);
+            for (arabic, bscore) in beam {
+                let penalty = 4 * (best - bscore);
+                let mut adjusted = attested::score(&arabic, penalty);
+                if adjusted > 138 {
+                    let stem = arabic.strip_prefix("ال").unwrap_or(&arabic);
+                    if passive
+                        && stem.trim_end_matches(['ة', 'ه']).chars().rev().nth(1) == Some('و')
+                    {
+                        adjusted += 22;
+                    }
+                    if bare.ends_with("at") && arabic.ends_with("ات") {
+                        adjusted += 12;
+                    }
+                    // Preserve an explicitly written medial vowel before the last
+                    // consonant in longer forms (e.g. ...any vs ...ny).
+                    if bare.ends_with('y')
+                        && bare.len() >= 5
+                        && bare.as_bytes()[bare.len() - 3] == b'a'
+                        && stem.chars().rev().nth(2) == Some('ا')
+                    {
+                        adjusted += 12;
+                    }
+                    if bare.starts_with("ta") && bare.ends_with("e2") && stem.ends_with("يق") {
+                        adjusted += 14;
+                    }
+                }
+                if exact || adjusted <= 138 {
+                    let weak_hamza = lower_norm.ends_with("a2")
+                        && arabic.ends_with('ء')
+                        && !arabic.ends_with("اء");
+                    if !weak_hamza {
+                        extras.push((arabic.clone(), adjusted));
+                    }
+                }
+                if !exact {
+                    add_score(&mut scores, arabic, adjusted);
+                }
             }
+        }
+
+        // Rank trusted matches first. Fill spare slots only after the winner is settled.
+        if scores.values().any(|score| *score >= 190) {
+            scores.retain(|_, score| *score > 138);
         }
 
         // 7. Context-aware Arabic bigram reranking
@@ -263,7 +428,9 @@ impl Engine {
         {
             for (cand, score) in scores.iter_mut() {
                 if let Some(&boost) = self.data.bigrams.get(&(prev.to_owned(), cand.clone())) {
-                    *score += boost * 2;
+                    // A common phrase can resolve ambiguity, but must not displace
+                    // an exact dictionary entry with a speculative letter sequence.
+                    *score += boost.saturating_mul(2).clamp(0, 40);
                 }
             }
         }
@@ -275,6 +442,13 @@ impl Engine {
                 .then_with(|| a.0.cmp(&b.0))
         });
 
+        if ranked.len() < limit {
+            if let Some((word, _)) = ranked.first() {
+                attested::alternatives(word, &mut extras);
+            }
+            extras.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.extend(extras);
+        }
         let mut out = Vec::with_capacity(limit);
         let mut seen = HashSet::new();
         for (cand, _) in ranked {
@@ -498,6 +672,19 @@ fn join_arabic_suffix(stem: &str, suffix: &str) -> String {
     format!("{stem}{suffix}")
 }
 
+fn laughter(key: &str) -> Option<usize> {
+    if key.len() >= 4 && key.bytes().all(|b| b == b'h') {
+        return Some(key.len());
+    }
+    (key.len() >= 4
+        && key.len() % 2 == 0
+        && key
+            .as_bytes()
+            .chunks_exact(2)
+            .all(|pair| matches!(pair, b"ha" | b"he" | b"hi")))
+    .then_some((key.len() / 2 * 3).min(crate::LIMIT))
+}
+
 fn split_trailing_punct(s: &str) -> (&str, &str) {
     let idx = s
         .rfind(|c: char| !matches!(c, '?' | '!' | ',' | '.' | ';' | ':'))
@@ -636,8 +823,12 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Weighted position-aware phonetic beam-search transducer for out-of-vocabulary Arabizi words.
+/// Keeps both a prefix-attested track (against the sorted Arabic frequency table) and an
+/// unconstrained phonetic track so real long Arabic words are never pruned by noisy paths
+/// while unseen slang and proper nouns still transliterate smoothly.
 fn transliterate_beam(word: &str, limit: usize) -> Vec<(String, i32)> {
-    const BEAM: usize = 24;
+    const RAW_BEAM: usize = 24;
+    const ATTESTED_BEAM: usize = 64;
     if word.is_empty() {
         return vec![];
     }
@@ -648,14 +839,32 @@ fn transliterate_beam(word: &str, limit: usize) -> Vec<(String, i32)> {
         return vec![];
     }
 
+    let has_article_prefix = tokens.first().is_some_and(|t| {
+        matches!(
+            *t,
+            "el" | "al"
+                | "wel"
+                | "wal"
+                | "bel"
+                | "bal"
+                | "fel"
+                | "fal"
+                | "lel"
+                | "lal"
+                | "kel"
+                | "kal"
+        )
+    });
+
     let mut states: Vec<(String, i32)> = vec![(String::new(), 0)];
     let n = tokens.len();
 
     for (idx, tok) in tokens.iter().enumerate() {
         let is_start = idx == 0;
+        let is_stem_start = is_start || (idx == 1 && has_article_prefix);
         let is_end = idx + 1 == n;
         let next_tok = tokens.get(idx + 1).copied();
-        let choices = grapheme_choices(tok, is_start, is_end, next_tok);
+        let choices = grapheme_choices(tok, is_start, is_stem_start, is_end, next_tok);
         let mut next_map: HashMap<String, i32> = HashMap::new();
 
         for (prefix, score) in &states {
@@ -685,8 +894,21 @@ fn transliterate_beam(word: &str, limit: usize) -> Vec<(String, i32)> {
 
         let mut next_vec: Vec<(String, i32)> = next_map.into_iter().collect();
         next_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        next_vec.truncate(BEAM);
-        states = next_vec;
+
+        let mut kept: Vec<(String, i32)> = Vec::with_capacity(RAW_BEAM + ATTESTED_BEAM);
+        let mut attested_count = 0usize;
+        for (rank, entry) in next_vec.into_iter().enumerate() {
+            if rank < RAW_BEAM {
+                if attested::has_prefix_or_clitic(&entry.0) {
+                    attested_count += 1;
+                }
+                kept.push(entry);
+            } else if attested_count < ATTESTED_BEAM && attested::has_prefix_or_clitic(&entry.0) {
+                attested_count += 1;
+                kept.push(entry);
+            }
+        }
+        states = kept;
     }
 
     states.retain(|(s, _)| !s.is_empty());
@@ -700,6 +922,19 @@ fn tokenize_arabizi(word: &str) -> Vec<&str> {
     let bytes = word.as_bytes();
     while i < bytes.len() {
         let rest = &word[i..];
+        // Compound definite article at word start ("wel"/"bel"/"fel"/"lel"/"kel" + >= 2 chars)
+        if i == 0
+            && bytes.len() >= 5
+            && let Some(prefix) = [
+                "wel", "wal", "bel", "bal", "fel", "fal", "lel", "lal", "kel", "kal",
+            ]
+            .into_iter()
+            .find(|p| rest.starts_with(p))
+        {
+            out.push(&word[0..prefix.len()]);
+            i += prefix.len();
+            continue;
+        }
         // Definite article at word start ("el"/"al" when followed by >= 2 chars)
         if i == 0 && bytes.len() >= 4 && (rest.starts_with("el") || rest.starts_with("al")) {
             out.push(&word[0..2]);
@@ -737,10 +972,16 @@ fn tokenize_arabizi(word: &str) -> Vec<&str> {
 fn grapheme_choices(
     tok: &str,
     is_start: bool,
+    is_stem_start: bool,
     is_end: bool,
     next_tok: Option<&str>,
 ) -> &'static [(&'static str, i32)] {
     match tok {
+        "wel" | "wal" if is_start => &[("وال", 14)],
+        "bel" | "bal" if is_start => &[("بال", 14)],
+        "fel" | "fal" if is_start => &[("فال", 14)],
+        "lel" | "lal" if is_start => &[("لل", 14)],
+        "kel" | "kal" if is_start => &[("كال", 14)],
         "el" | "al" if is_start => &[("ال", 14), ("إل", 2)],
         "3'" | "gh" | "8" => &[("غ", 12), ("ق", 2)],
         "7'" | "kh" | "5" => &[("خ", 13)],
@@ -752,36 +993,44 @@ fn grapheme_choices(
         "ch" => &[("ش", 11), ("تش", 8)],
         "th" => &[("ث", 10), ("ت", 9), ("ذ", 6)],
         "ph" => &[("ف", 12)],
+        "aa" if is_end => &[("ا", 12), ("اء", 11), ("آ", 6)],
         "aa" => &[("ا", 12), ("آ", 6)],
         "ee" | "ei" | "ey" | "ii" => &[("ي", 12)],
         "oo" | "ou" => &[("و", 12)],
         "ay" => &[("اي", 10), ("ي", 7)],
         "aw" => &[("او", 10), ("و", 7)],
         "ah" if is_end => &[("ة", 13), ("ه", 9), ("ا", 5)],
-        "ah" => &[("اه", 10), ("ح", 6)],
+        "ah" => &[("اه", 10), ("ه", 10), ("ح", 6)],
         "2" if is_start => &[("أ", 11), ("ق", 10), ("إ", 10), ("ا", 8)],
-        "2" if is_end => &[("ق", 10), ("ء", 10), ("أ", 8)],
-        "2" => &[("ق", 10), ("أ", 9), ("ئ", 8), ("ء", 7), ("ا", 6)],
+        "2" if is_stem_start => &[("أ", 11), ("ا", 11), ("إ", 10), ("ق", 10)],
+        "2" if is_end => &[("ق", 10), ("ء", 10), ("أ", 8), ("ئ", 7)],
+        "2" => &[("ق", 10), ("أ", 9), ("ئ", 8), ("ء", 7), ("ؤ", 8), ("ا", 6)],
         "3" => &[("ع", 13)],
         "4" => &[("ش", 7), ("٤", 4)],
         "6" => &[("ط", 12), ("ت", 5)],
         "7" => &[("ح", 13)],
         "9" => &[("ص", 11), ("ق", 8)],
         "a" if is_start => &[("أ", 11), ("ا", 10), ("ع", 3)],
-        "a" if is_end => &[("ة", 11), ("ا", 10), ("ى", 7)],
+        "a" if is_stem_start => &[("أ", 10), ("ا", 10), ("", 10), ("إ", 8)],
+        "a" if is_end => &[("ة", 11), ("ا", 10), ("ى", 7), ("اة", 7)],
+        "a" if next_tok == Some("2") => &[("ا", 11), ("", 10)],
         "a" => &[("", 10), ("ا", 9)],
         "e" if is_start => &[("إ", 10), ("ا", 9), ("أ", 7)],
+        "e" if is_stem_start => &[("ا", 11), ("إ", 10), ("", 10), ("أ", 8), ("ي", 6)],
         "e" if is_end => &[("ي", 10), ("ه", 8), ("ة", 7)],
         "e" => &[("", 10), ("ي", 7)],
         "i" if is_start => &[("إ", 11), ("ا", 9)],
+        "i" if is_stem_start => &[("ا", 11), ("إ", 10), ("ي", 9), ("", 8)],
         "i" if is_end => &[("ي", 13), ("ى", 5)],
         "i" => &[("ي", 10), ("", 8)],
         "o" if is_start => &[("أو", 10), ("أ", 9), ("ا", 7)],
+        "o" if is_stem_start => &[("أ", 10), ("أو", 9), ("ا", 9), ("و", 9), ("", 9)],
         "o" if is_end => &[("و", 11), ("ه", 9)],
-        "o" => &[("", 10), ("و", 9)],
+        "o" => &[("و", 10), ("", 10)],
         "u" if is_start => &[("أو", 9), ("أ", 9), ("ا", 7)],
+        "u" if is_stem_start => &[("أ", 10), ("أو", 9), ("ا", 9), ("و", 9), ("", 9)],
         "u" if is_end => &[("و", 11), ("ه", 7)],
-        "u" => &[("", 10), ("و", 9)],
+        "u" => &[("و", 10), ("", 10)],
         "b" | "p" => &[("ب", 12)],
         "t" if is_end => &[("ت", 12), ("ة", 8), ("ط", 5)],
         "t" => &[("ت", 12), ("ط", 7)],
@@ -789,10 +1038,10 @@ fn grapheme_choices(
         "j" => &[("ج", 12)],
         "h" if is_end => &[("ه", 11), ("ة", 10), ("ح", 6)],
         "h" => &[("ه", 11), ("ح", 8)],
-        "d" => &[("د", 12), ("ض", 7)],
+        "d" => &[("د", 12), ("ض", 7), ("ذ", 5)],
         "r" => &[("ر", 13)],
         "z" => &[("ز", 11), ("ذ", 7), ("ظ", 6)],
-        "s" => &[("س", 12), ("ص", 7)],
+        "s" => &[("س", 12), ("ص", 10)],
         "f" | "v" => &[("ف", 12)],
         "q" => &[("ق", 12), ("ك", 5)],
         "k" => &[("ك", 12), ("ق", 6)],
@@ -1008,6 +1257,25 @@ fn validate(token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_spellings_have_a_dictionary_first_choice() {
+        let engine = Engine::connect().unwrap();
+        for (key, entries) in &engine.data.exact_ci {
+            if !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'\''))
+            {
+                continue;
+            }
+            let result = engine.query_with_context(key, None, 5).unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| result.first() == Some(&entry.arabic)),
+                "{key} {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn bounds() {

@@ -38,6 +38,7 @@ pub struct DiagnosticsReport {
 pub enum UpdateResult {
     UpToDate { latest: String },
     Available { latest: String, url: String },
+    InstallerStarted,
     NotPublished,
     Error(String),
 }
@@ -193,10 +194,7 @@ pub fn switch() -> Result<()> {
                 HKL::default(),
                 TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
             )?;
-            if let Some(hkl) = layouts[..n]
-                .iter()
-                .find(|v| v.0 as usize as u16 == LANG)
-            {
+            if let Some(hkl) = layouts[..n].iter().find(|v| v.0 as usize as u16 == LANG) {
                 let _ = PostMessageW(
                     Some(GetForegroundWindow()),
                     WM_INPUTLANGCHANGEREQUEST,
@@ -267,29 +265,160 @@ pub fn set_backdrop_mica(enable: bool) -> Result<()> {
 /// On-demand manual GitHub Releases update checker (only triggered by user click in Diagnostics).
 /// Loads Windows' built-in `winhttp.dll` dynamically from System32 — zero external dependencies,
 /// zero background network calls, and never linked into the offline TSF typing DLLs.
-pub fn check_github_release() -> UpdateResult {
-    let current = env!("CARGO_PKG_VERSION");
-    match fetch_latest_release_json() {
-        Ok((200, body)) => {
-            let Some(tag) = extract_json_string(&body, "tag_name") else {
-                return UpdateResult::Error("Unexpected response from GitHub Releases.".into());
-            };
-            let url = extract_json_string(&body, "html_url")
-                .filter(|u| u.starts_with("https://github.com/Nin9sKi/Araglyph/releases"))
-                .unwrap_or_else(|| RELEASES_URL.to_owned());
-            if is_newer_version(&tag, current) {
-                UpdateResult::Available { latest: tag, url }
-            } else {
-                UpdateResult::UpToDate { latest: tag }
-            }
-        }
-        Ok((404, _)) => UpdateResult::NotPublished,
-        Ok((code, _)) => UpdateResult::Error(format!("GitHub returned HTTP {code}.")),
-        Err(msg) => UpdateResult::Error(msg),
+pub fn check_github_release(install: bool) -> UpdateResult {
+    let body = match github_get("/repos/Nin9sKi/Araglyph/releases/latest", false, 524288) {
+        Ok((200, body)) => body,
+        Ok((404, _)) => return UpdateResult::NotPublished,
+        Ok((code, _)) => return UpdateResult::Error(format!("GitHub returned HTTP {code}.")),
+        Err(msg) => return UpdateResult::Error(msg),
+    };
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return UpdateResult::Error("Unexpected response from GitHub Releases.".into());
+    };
+    let Some(tag) = meta["tag_name"].as_str().filter(|tag| stable_tag(tag)) else {
+        return UpdateResult::Error("Expected a stable release version.".into());
+    };
+    if !is_newer_version(tag, env!("CARGO_PKG_VERSION")) {
+        return UpdateResult::UpToDate {
+            latest: tag.to_owned(),
+        };
+    }
+    if install && number("InstallOnCheck", 0) == 1 {
+        return match install_release(&meta) {
+            Ok(()) => UpdateResult::InstallerStarted,
+            Err(e) => UpdateResult::Error(e),
+        };
+    }
+    UpdateResult::Available {
+        latest: tag.to_owned(),
+        url: format!("{RELEASES_URL}/tag/{tag}"),
     }
 }
 
-fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
+fn stable_tag(tag: &str) -> bool {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    version.split('.').count() == 3
+        && version.split('.').all(|v| {
+            !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u32>().is_ok()
+        })
+}
+
+fn verified_asset(meta: &serde_json::Value) -> Option<(u64, usize, &str)> {
+    let tag = meta["tag_name"].as_str()?;
+    if !stable_tag(tag)
+        || !is_newer_version(tag, env!("CARGO_PKG_VERSION"))
+        || meta["draft"] != false
+        || meta["prerelease"] != false
+        || meta["immutable"] != true
+    {
+        return None;
+    }
+    let asset = meta["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"] == "Araglyph-Setup.exe")?;
+    let id = asset["id"].as_u64()?;
+    let size = usize::try_from(asset["size"].as_u64()?).ok()?;
+    let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+    (asset["state"] == "uploaded"
+        && id > 0
+        && (1..=128 * 1024 * 1024).contains(&size)
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some((id, size, digest))
+}
+
+fn install_release(meta: &serde_json::Value) -> std::result::Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, OpenOptions},
+        io::{Read, Write},
+        os::windows::fs::OpenOptionsExt,
+    };
+    use windows::Win32::UI::Shell::*;
+    let (id,size,digest)=verified_asset(meta).ok_or("Automatic install needs a newer immutable release with a SHA-256 digest. Open Releases to review it.")?;
+    let path = format!("/repos/Nin9sKi/Araglyph/releases/assets/{id}");
+    let (status, body) = github_get(&path, true, size)?;
+    if status != 200
+        || body.len() != size
+        || !body.starts_with(b"MZ")
+        || !Sha256::digest(&body)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>()
+            .eq_ignore_ascii_case(digest)
+    {
+        return Err("Installer verification failed.".into());
+    }
+    let root = std::env::var_os("LOCALAPPDATA").ok_or("No local app data folder")?;
+    let dir = PathBuf::from(root).join("Araglyph").join("Updates");
+    let io_err = |e: std::io::Error| e.to_string();
+    fs::create_dir_all(&dir).map_err(io_err)?;
+    let path = dir.join(format!("Araglyph-{id}-{}.exe", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .map_err(io_err)?;
+    file.write_all(&body).map_err(io_err)?;
+    file.sync_all().map_err(io_err)?;
+    drop(file);
+    // Deny modification and deletion across verification and the Windows launch.
+    let mut locked = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .map_err(io_err)?;
+    let mut check = Vec::new();
+    (&mut locked)
+        .take(size as u64 + 1)
+        .read_to_end(&mut check)
+        .map_err(io_err)?;
+    if check != body || number("InstallOnCheck", 0) != 1 {
+        return Err("Update cancelled.".into());
+    }
+    let exe = HSTRING::from(path.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: w!("/SILENT /NORESTART"),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let result = unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.to_string());
+    drop(locked);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+#[test]
+fn update_gates() {
+    let mut release = serde_json::json!({"tag_name":"v99.1.0","draft":false,"prerelease":false,"immutable":true,
+        "assets":[{"id":1,"name":"Araglyph-Setup.exe","state":"uploaded","size":300,"digest":format!("sha256:{}","a".repeat(64))}]});
+    assert!(verified_asset(&release).is_some());
+    for (field, value) in [("immutable", false), ("draft", true), ("prerelease", true)] {
+        release[field] = value.into();
+        assert!(verified_asset(&release).is_none());
+        release[field] = (!value).into();
+    }
+    for tag in ["0.0.1", "v99.2.1-beta", "v1.2.3/other", "v99.1.0.1"] {
+        release["tag_name"] = tag.into();
+        assert!(verified_asset(&release).is_none());
+    }
+    release["tag_name"] = "v99.1.0".into();
+    release["assets"][0]["digest"] = "sha256:bad".into();
+    assert!(verified_asset(&release).is_none());
+}
+
+fn github_get(
+    path: &str,
+    binary: bool,
+    limit: usize,
+) -> std::result::Result<(u32, Vec<u8>), String> {
     type HInternet = *mut c_void;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
@@ -300,7 +429,7 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
         let lib = LoadLibraryExW(w!("winhttp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
             .map_err(|_| "Windows HTTP service is unavailable.".to_owned())?;
 
-        let result = (|| -> std::result::Result<(u32, String), String> {
+        let result = (|| -> std::result::Result<(u32, Vec<u8>), String> {
             let open: unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, u32) -> HInternet =
                 std::mem::transmute(
                     GetProcAddress(lib, s!("WinHttpOpen"))
@@ -388,7 +517,7 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
             let req = open_req(
                 conn,
                 w!("GET"),
-                w!("/repos/Nin9sKi/Araglyph/releases/latest"),
+                PCWSTR(HSTRING::from(path).as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
                 std::ptr::null(),
@@ -400,7 +529,11 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
                 return Err("Could not create update request.".into());
             }
 
-            let headers = w!("Accept: application/vnd.github+json\r\n");
+            let headers = if binary {
+                w!("Accept: application/octet-stream\r\n")
+            } else {
+                w!("Accept: application/vnd.github+json\r\n")
+            };
             let ok = send_req(req, headers, u32::MAX, std::ptr::null(), 0, 0, 0).as_bool()
                 && recv_resp(req, std::ptr::null_mut()).as_bool();
             if !ok {
@@ -423,7 +556,7 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
 
             let mut body = Vec::new();
             let mut chunk = [0u8; 4096];
-            while body.len() < 65_536 {
+            while body.len() <= limit {
                 let mut got = 0u32;
                 if !read_data(req, chunk.as_mut_ptr(), chunk.len() as u32, &mut got).as_bool()
                     || got == 0
@@ -437,7 +570,7 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
             let _ = close_handle(conn);
             let _ = close_handle(session);
 
-            Ok((status_code, String::from_utf8_lossy(&body).into_owned()))
+            Ok((status_code, body))
         })();
 
         let _ = FreeLibrary(lib);
@@ -445,6 +578,7 @@ fn fetch_latest_release_json() -> std::result::Result<(u32, String), String> {
     }
 }
 
+#[cfg(test)]
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let start = json.find(&needle)? + needle.len();
@@ -799,7 +933,10 @@ mod tests {
     #[test]
     fn parses_github_release_json_and_compares_versions() {
         let sample = r#"{"tag_name": "v0.4.0", "html_url": "https://github.com/Nin9sKi/Araglyph/releases/tag/v0.4.0"}"#;
-        assert_eq!(extract_json_string(sample, "tag_name").as_deref(), Some("v0.4.0"));
+        assert_eq!(
+            extract_json_string(sample, "tag_name").as_deref(),
+            Some("v0.4.0")
+        );
         assert_eq!(
             extract_json_string(sample, "html_url").as_deref(),
             Some("https://github.com/Nin9sKi/Araglyph/releases/tag/v0.4.0")

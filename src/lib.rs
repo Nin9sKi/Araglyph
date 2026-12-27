@@ -1,4 +1,8 @@
+pub mod ai_worker;
 pub mod config;
+#[doc(hidden)]
+pub mod inference;
+pub mod live_ai;
 pub mod design;
 pub mod engine;
 pub mod maintenance;
