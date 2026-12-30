@@ -1,0 +1,79 @@
+name: Copy Language Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      destination:
+        description: 'Destination release tag'
+        required: true
+        default: '0.4.3'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE: v0.4.2
+      DESTINATION: ${{ inputs.destination }}
+
+    steps:
+      - name: Verify releases
+        run: |
+          set -euo pipefail
+          [[ "$DESTINATION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE" != "$DESTINATION" ]]
+          gh release view "$SOURCE"
+          gh release view "$DESTINATION"
+
+      - name: Copy and verify Language Pack
+        run: |
+          set -euo pipefail
+
+          files=(
+            "Araglyph-Language-Pack.exe"
+            "Araglyph-Language-Pack-1.bin"
+            "Araglyph-Language-Pack-2.bin"
+          )
+
+          digest() {
+            gh api "repos/$GH_REPO/releases/tags/$1" |
+              jq -r --arg name "$2" \
+              '.assets[] | select(.name == $name) | .digest'
+          }
+
+          for file in "${files[@]}"; do
+            expected=$(digest "$SOURCE" "$file")
+            [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+            existing=$(digest "$DESTINATION" "$file")
+
+            if [[ -n "$existing" ]]; then
+              if [[ "$existing" == "$expected" ]]; then
+                echo "Already verified: $file"
+                continue
+              fi
+              echo "Conflicting file detected: $file"
+              exit 1
+            fi
+
+            echo "Downloading $file"
+            gh release download "$SOURCE" --pattern "$file"
+
+            echo "${expected#sha256:}  $file" | sha256sum -c -
+
+            echo "Uploading $file"
+            gh release upload "$DESTINATION" "$file"
+
+            actual=$(digest "$DESTINATION" "$file")
+            [[ "$actual" == "$expected" ]]
+
+            echo "Successfully verified: $file"
+            rm "$file"
+          done
