@@ -1,3 +1,21 @@
+# Araglyph 0.4.3 local preview
+
+## Fixes & Verification
+
+On Windows 11 x64, release-mode builds and serialized tests (`--test-threads=1`) passed on both architectures with **zero warnings**:
+
+- **Near-word candidate popup placement (`src/popup.rs`, `src/tsf.rs`):** Added `ITfTextLayoutSink::OnLayoutChange` tracking, post-layout read-only `GetTextExt` refresh, active composition-range anchoring, MSAA `OBJID_CARET` fallback outside `DoEditSession`, `(0, 0)` Win32 caret support, large-heading/multi-monitor rect validation, and removed the mouse-cursor (`GetCursorPos`) fallback. Verified via `popup::anchor_validation_and_reposition_handle_multimonitor_and_large_text` alongside existing multi-monitor, hit-testing, and layout tests.
+- **Microsoft Word, PowerPoint & universal app compatibility (`src/tsf.rs`, `src/popup.rs`):** Allowed verified writable, non-disabled TSF/CUAS contexts that omit optional `GUID_PROP_INPUTSCOPE` (`E_NOTIMPL`/`E_FAIL`) to type with disk learning disabled (`Field::NoLearning`), handled integer `InputScope` variants, added `ITfInsertAtSelection` fallback and BiDi-safe composition checks, resolved owned/UWP windows cleanly, and kept all password/PIN/private/read-only/disabled/secure-mode protections intact (`tsf::protected_input_scopes_are_blocked` + RichEdit password/compartment tests).
+- **Automated unit & suggestion tests:** x64 lib **32/32**, x86 lib **32/32**, x64 suggestions **8/8**, x86 suggestions **8/8**, x64 GUI bin **3/3**, `Araglyph.exe --smoke` exited `0`.
+- **Offline engine benchmark (`araglyph-check.exe`, 1,979 entries, 6,342 variants, 378 pairs, 160 queries, 1,110 candidates, 0 empty):** x64 `12.17 ms` init / `p50=46 µs` / `p95=203 µs` / `max=871 µs`; x86 `11.71 ms` init / `p50=58 µs` / `p95=237 µs` / `max=495 µs`.
+- **PE & subsystem audit:** Both x64 & x86 `araglyph.dll` have **zero network imports** (standard Windows DLLs only, including local `oleacc.dll` for caret location).
+- **Taskbar icon persistence (`src/bin/araglyph-helper.rs`, `src/maintenance.rs`):** Registered `IconFile` against permanent `Araglyph.exe`, re-registered profile on icon-path migration, and notified Windows Shell (`SHChangeNotify`) in both admin and user contexts.
+- **Installer package:** `Araglyph-Setup.exe` (`11,094,867` bytes, SHA-256 `047025e8cca1ded9efaf8c15aab576fc4188e8c7a61b57641e5feeb4adb842bc`, DLLs `araglyph64-043.dll` / `araglyph32-043.dll`). Compatible with the existing optional Language Pack without reinstalling it.
+
+## Open Checks (Not Yet Performed for 0.4.3)
+
+- Live Windows upgrade of v0.4.3 over prior installations, interactive typing verification inside Microsoft Word, PowerPoint, browsers, and chat apps after installing `Araglyph-Setup.exe`, Windows 10 clean-VM checks, and Windows Defender scanning of the unsigned 0.4.3 installer remain to be verified upon user installation.
+
 # Araglyph 0.4.2 local preview
 
 ## Fixes & Verification

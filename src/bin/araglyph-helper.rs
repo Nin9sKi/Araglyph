@@ -6,11 +6,15 @@
 
 #![windows_subsystem = "windows"]
 
-use araglyph::maintenance::{DLL_VER, PROFILE_NAME, step};
+use araglyph::maintenance::{PROFILE_NAME, step};
 use araglyph::tsf::{LANG, PROFILE, SERVICE};
 use std::path::PathBuf;
 use windows::{
-    Win32::{Foundation::*, System::Com::*, UI::TextServices::*},
+    Win32::{
+        Foundation::*,
+        System::{Com::*, Registry::*},
+        UI::{Shell::*, TextServices::*},
+    },
     core::*,
 };
 
@@ -110,11 +114,33 @@ fn profile() -> Result<()> {
             Some("register") => {
                 let is_upgrade = std::env::args().nth(2).as_deref() == Some("--upgrade");
                 let name: Vec<u16> = PROFILE_NAME.encode_utf16().collect();
-                let path: Vec<u16> = directory
-                    .join(format!("araglyph64-{DLL_VER}.dll"))
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .collect();
+                // Use the permanent, unversioned Araglyph.exe for the TSF profile icon so
+                // Windows Taskbar / Language Switcher icon caching never breaks when old
+                // versioned TSF DLLs are moved aside during upgrades.
+                let icon_path_str = directory.join("Araglyph.exe").to_string_lossy().into_owned();
+                let path: Vec<u16> = icon_path_str.encode_utf16().collect();
+
+                let current_icon_file = || -> Option<String> {
+                    let mut buf = [0u16; 1024];
+                    let mut bytes = size_of_val(&buf) as u32;
+                    let key = w!(
+                        r"SOFTWARE\Microsoft\CTF\TIP\{DBCC6B67-30A1-4F02-805B-9CEBB039CEB3}\LanguageProfile\0x00000c01\{68BFB768-B342-480F-936C-ECF362A62FE9}"
+                    );
+                    RegGetValueW(
+                        HKEY_LOCAL_MACHINE,
+                        key,
+                        w!("IconFile"),
+                        RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ,
+                        None,
+                        Some(buf.as_mut_ptr().cast()),
+                        Some(&mut bytes),
+                    )
+                    .ok()
+                    .ok()?;
+                    let end = buf.iter().position(|&v| v == 0).unwrap_or(buf.len());
+                    Some(String::from_utf16_lossy(&buf[..end]))
+                };
+                let prev_icon = current_icon_file();
 
                 let register_profile = || -> Result<()> {
                     step(
@@ -134,6 +160,15 @@ fn profile() -> Result<()> {
                     )
                 };
 
+                // If upgrading from a build whose IconFile pointed at a versioned DLL (e.g.
+                // araglyph64-042.dll), unregister first so CTF notifies Windows Explorer to
+                // reload the permanent Araglyph.exe icon instead of caching a moved DLL path.
+                let icon_changed = prev_icon
+                    .as_deref()
+                    .is_some_and(|p| !p.eq_ignore_ascii_case(&icon_path_str));
+                if icon_changed {
+                    let _ = mgr.UnregisterProfile(&SERVICE, LANG, &PROFILE, 0);
+                }
                 register_profile()?;
 
                 // Confirm that Windows displays "Araglyph" (e.g. after upgrading from legacy "7arf").
@@ -145,6 +180,7 @@ fn profile() -> Result<()> {
                     let _ = mgr.UnregisterProfile(&SERVICE, LANG, &PROFILE, 0);
                     register_profile()?;
                 }
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
 
                 let result = (|| {
                     for cat in CATEGORIES {

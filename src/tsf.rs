@@ -415,6 +415,8 @@ struct State {
     undo: RefCell<Option<Conversion>>,
     preserved_undo: RefCell<Option<(u32, bool, bool)>>,
     keystroke_mgr: RefCell<Option<ITfKeystrokeMgr>>,
+    layout_sink: RefCell<Option<(ITfContext, u32)>>,
+    locating: Cell<bool>,
     prev_arabic: RefCell<Option<(ITfContext, String)>>,
     pause_notice: RefCell<Option<Popup>>,
     bypass: Cell<bool>,
@@ -423,6 +425,57 @@ struct State {
     word: RefCell<Option<Word>>,
     busy: Cell<bool>,
     worker: RefCell<Option<Worker>>,
+}
+
+#[implement(ITfTextLayoutSink)]
+struct LayoutSink(std::rc::Weak<State>);
+
+impl ITfTextLayoutSink_Impl for LayoutSink_Impl {
+    fn OnLayoutChange(
+        &self,
+        pic: Ref<ITfContext>,
+        lcode: TfLayoutCode,
+        _pview: Ref<ITfContextView>,
+    ) -> Result<()> {
+        if lcode != TF_LC_CHANGE && lcode != TF_LC_CREATE {
+            return Ok(());
+        }
+        let Some(state) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let Some(ctx) = pic.as_ref() else {
+            return Ok(());
+        };
+        state.request_reposition(ctx, TF_ES_READ | TF_ES_ASYNCDONTCARE);
+        Ok(())
+    }
+}
+
+#[implement(ITfEditSession)]
+struct Locate {
+    state: Rc<State>,
+    ctx: ITfContext,
+    found: Rc<Cell<Option<RECT>>>,
+}
+
+impl ITfEditSession_Impl for Locate_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        let word = self.state.word.borrow();
+        let Some(w) = word.as_ref().filter(|w| w.ctx == self.ctx) else {
+            return Ok(());
+        };
+        let Some(owner) = crate::popup::editor_window(&self.ctx) else {
+            return Ok(());
+        };
+        let comp_range = unsafe { w.composition.GetRange().ok() };
+        if let Some(rect) =
+            crate::popup::text_ext_rect(&self.ctx, ec, comp_range.as_ref(), owner)
+        {
+            self.found.set(Some(rect));
+            w.pending.reposition(rect);
+        }
+        Ok(())
+    }
 }
 
 const UNDO_DESC: &[u16] = &[b'U' as u16, b'n' as u16, b'd' as u16, b'o' as u16];
@@ -496,6 +549,65 @@ impl State {
         self.undo.take();
         self.unpreserve_undo();
     }
+
+    fn advise_layout(self: &Rc<Self>, ctx: &ITfContext) {
+        if self
+            .layout_sink
+            .borrow()
+            .as_ref()
+            .is_some_and(|(existing, _)| existing == ctx)
+        {
+            return;
+        }
+        self.unadvise_layout();
+        unsafe {
+            let Ok(source) = ctx.cast::<ITfSource>() else {
+                return;
+            };
+            let sink: ITfTextLayoutSink = LayoutSink(Rc::downgrade(self)).into();
+            if let Ok(cookie) = source.AdviseSink(&ITfTextLayoutSink::IID, &sink) {
+                self.layout_sink.replace(Some((ctx.clone(), cookie)));
+            }
+        }
+    }
+
+    fn unadvise_layout(&self) {
+        if let Some((ctx, cookie)) = self.layout_sink.take() {
+            unsafe {
+                if let Ok(source) = ctx.cast::<ITfSource>() {
+                    let _ = source.UnadviseSink(cookie);
+                }
+            }
+        }
+    }
+
+    fn request_reposition(
+        self: &Rc<Self>,
+        ctx: &ITfContext,
+        flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    ) -> Option<RECT> {
+        let tid = self.client.get();
+        if tid == 0 || self.busy.get() || self.locating.replace(true) {
+            return None;
+        }
+        let matches = self
+            .word
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.ctx == *ctx);
+        let found = Rc::new(Cell::new(None));
+        if matches {
+            let session: ITfEditSession = Locate {
+                state: self.clone(),
+                ctx: ctx.clone(),
+                found: found.clone(),
+            }
+            .into();
+            let _ = unsafe { ctx.RequestEditSession(tid, &session, flags) };
+        }
+        self.locating.set(false);
+        found.get()
+    }
 }
 #[implement(ITfTextInputProcessorEx, ITfKeyEventSink)]
 #[derive(Default)]
@@ -536,6 +648,7 @@ impl ITfTextInputProcessor_Impl for Service_Impl {
     }
     fn Deactivate(&self) -> Result<()> {
         self.end_word();
+        self.state.unadvise_layout();
         self.state.clear_undo();
         self.state.keystroke_mgr.take();
         self.state.worker.take();
@@ -733,6 +846,7 @@ impl Service_Impl {
         Ok(false)
     }
     fn end_word(&self) {
+        self.state.unadvise_layout();
         self.state.clear_undo();
         self.state.prev_arabic.take();
         self.state.pause_notice.take();
@@ -765,6 +879,15 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         let Some(context) = ctx.as_ref().or(focused.as_ref()) else {
             return Ok(false.into());
         };
+        if self
+            .state
+            .word
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.ctx != *context)
+        {
+            self.end_word();
+        }
         // Consume auto-repeat events for keys (like Enter/Tab/Esc) that just committed
         // or cancelled a composition, preventing leaked submissions while the key is held.
         // Never swallow held Backspace repeats so holding Backspace continues deleting
@@ -993,6 +1116,7 @@ impl ITfCompositionSink_Impl for Termination_Impl {
             if matches {
                 state.word.take();
                 state.prev_arabic.take();
+                state.unadvise_layout();
             }
         }
         Ok(())
@@ -1032,6 +1156,18 @@ fn keyboard_disabled(ctx: &ITfContext) -> Result<bool> {
     }
 }
 
+fn is_protected_input_scope(scope: InputScope) -> bool {
+    matches!(
+        scope,
+        IS_PASSWORD
+            | IS_PRIVATE
+            | IS_NUMERIC_PASSWORD
+            | IS_NUMERIC_PIN
+            | IS_ALPHANUMERIC_PIN
+            | IS_ALPHANUMERIC_PIN_SET
+    )
+}
+
 fn field(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<Field> {
     unsafe {
         let status = ctx.GetStatus()?;
@@ -1042,26 +1178,44 @@ fn field(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<Field> {
             return Ok(Field::Protected);
         }
         use windows::Win32::UI::WindowsAndMessaging::*;
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
         let focused = GetFocus();
-        let hwnd = if !focused.is_invalid() {
+        let view_hwnd = ctx
+            .GetActiveView()
+            .and_then(|v| v.GetWnd())
+            .ok()
+            .filter(|&w| !w.is_invalid() && GetWindowThreadProcessId(w, None) == tid)
+            .unwrap_or_default();
+        let hwnd = if !focused.is_invalid() && GetWindowThreadProcessId(focused, None) == tid {
             focused
+        } else if !view_hwnd.is_invalid() {
+            view_hwnd
         } else {
-            ctx.GetActiveView()
-                .and_then(|v| v.GetWnd())
-                .ok()
-                .filter(|&w| {
-                    !w.is_invalid()
-                        && GetWindowThreadProcessId(w, None)
-                            == windows::Win32::System::Threading::GetCurrentThreadId()
-                })
-                .unwrap_or_default()
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() && GetWindowThreadProcessId(fg, None) == tid {
+                fg
+            } else {
+                HWND::default()
+            }
         };
         let mut name = [0u16; 128];
-        let n = GetClassNameW(hwnd, &mut name);
+        let n = if hwnd.is_invalid() {
+            0
+        } else {
+            GetClassNameW(hwnd, &mut name)
+        };
         let class = String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase();
         let native_edit = matches!(
             class.as_str(),
-            "edit" | "richedit50w" | "richedit20w" | "richeditd2dpt" | "richeditd2d"
+            "edit"
+                | "richedit"
+                | "richedit20a"
+                | "richedit20w"
+                | "riched20w"
+                | "richedit50w"
+                | "richedit60w"
+                | "richeditd2dpt"
+                | "richeditd2d"
         );
         if native_edit {
             // EM_GETPASSWORDCHAR is safe here only on our own thread's focused edit.
@@ -1076,40 +1230,37 @@ fn field(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<Field> {
             .and_then(|p| p.GetValue(ec, range))
         {
             Ok(value) => value,
-            Err(e) if matches!(e.code(), E_FAIL | E_NOTIMPL) => {
-                if native_edit {
-                    let view = ctx.GetActiveView()?.GetWnd()?;
-                    if view == hwnd || IsChild(view, hwnd).as_bool() {
-                        return Ok(Field::NoLearning);
-                    }
-                }
-                // A transitory text store can omit the input-scope property.
-                // Require the focused editor, enabled TSF compartments and
-                // evidence of an active IME. Never learn in this fallback.
+            Err(e)
+                if matches!(
+                    e.code(),
+                    E_FAIL | E_NOTIMPL | E_NOINTERFACE | DISP_E_MEMBERNOTFOUND | TF_E_NOPROVIDER
+                ) =>
+            {
+                // Many native TSF and CUAS applications (including Microsoft Word, PowerPoint,
+                // Excel, Outlook, OneNote, Scintilla/Notepad++, Qt, WPF, Java, and Electron)
+                // do not expose the optional GUID_PROP_INPUTSCOPE property. Once read-only,
+                // disabled TSF compartments, and Win32 password checks pass on a live
+                // current-thread editor, allow typing while keeping disk learning disabled.
                 if matches!(disabled, Ok(false))
-                    && !focused.is_invalid()
-                    && crate::popup::editor_window(ctx) == Some(GetAncestor(focused, GA_ROOT))
-                    && GetWindowThreadProcessId(focused, None)
-                        == windows::Win32::System::Threading::GetCurrentThreadId()
+                    && (!hwnd.is_invalid() || crate::popup::editor_window(ctx).is_some())
                 {
-                    let transitory = status.dwStaticFlags & TS_SS_TRANSITORY != 0;
-                    let chrome = class.starts_with("chrome_widgetwin_")
-                        || class == "chrome_renderwidgethosthwnd";
-                    if (transitory && chrome && status.dwStaticFlags & TS_SS_NOHIDDENTEXT != 0)
-                        || (!native_edit
-                            && transitory
-                            && crate::popup::ime_point(focused).is_some())
-                        || (class == "zed::window" && has_ime(focused))
-                    {
-                        return Ok(Field::NoLearning);
-                    }
+                    return Ok(Field::NoLearning);
                 }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
-        if value.Anonymous.Anonymous.vt == VT_EMPTY {
+        let vt = value.Anonymous.Anonymous.vt;
+        if vt == VT_EMPTY {
             return Ok(Field::Normal);
+        }
+        if vt == VT_I4 || vt == VT_UI4 {
+            let raw = i32::try_from(&value).unwrap_or(0);
+            return Ok(if is_protected_input_scope(InputScope(raw)) {
+                Field::Protected
+            } else {
+                Field::Normal
+            });
         }
         let scope: ITfInputScope = IUnknown::try_from(&value)?.cast()?;
         let mut ptr = std::ptr::null_mut();
@@ -1120,35 +1271,14 @@ fn field(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<Field> {
             || (count != 0
                 && std::slice::from_raw_parts(ptr, count as usize)
                     .iter()
-                    .any(|s| {
-                        matches!(
-                            *s,
-                            IS_PASSWORD
-                                | IS_PRIVATE
-                                | IS_NUMERIC_PASSWORD
-                                | IS_NUMERIC_PIN
-                                | IS_ALPHANUMERIC_PIN
-                                | IS_ALPHANUMERIC_PIN_SET
-                        )
-                    }));
+                    .copied()
+                    .any(is_protected_input_scope));
         CoTaskMemFree(Some(ptr.cast()));
         Ok(if block {
             Field::Protected
         } else {
             Field::Normal
         })
-    }
-}
-
-fn has_ime(hwnd: HWND) -> bool {
-    use windows::Win32::UI::Input::Ime::*;
-    unsafe {
-        let imc = ImmGetContext(hwnd);
-        if imc.is_invalid() {
-            return false;
-        }
-        let _ = ImmReleaseContext(hwnd, imc);
-        true
     }
 }
 
@@ -1191,7 +1321,15 @@ struct Edit {
     eaten: Rc<Cell<bool>>,
 }
 impl Edit_Impl {
-    fn popup(&self, ec: u32, text: &str, field: Field) -> Result<Popup> {
+    fn popup(
+        &self,
+        ec: u32,
+        comp_range: Option<&ITfRange>,
+        prev_anchor: Option<RECT>,
+        text: &str,
+        field: Field,
+    ) -> Result<Popup> {
+        self.state.advise_layout(&self.ctx);
         let prev = self
             .state
             .prev_arabic
@@ -1207,29 +1345,70 @@ impl Edit_Impl {
         );
         let handle = Rc::downgrade(&self.state);
         let context = self.ctx.clone();
-        let popup = Popup::new(&self.ctx, ec, text, reply, move |idx| {
-            if let Some(state) = handle.upgrade() {
-                if state.busy.replace(true) {
-                    return;
+        let refresh_handle = Rc::downgrade(&self.state);
+        let refresh_ctx = self.ctx.clone();
+        let popup = Popup::new(
+            &self.ctx,
+            ec,
+            comp_range,
+            prev_anchor,
+            text,
+            reply,
+            move |idx| {
+                if let Some(state) = handle.upgrade() {
+                    if state.busy.replace(true) {
+                        return;
+                    }
+                    let session: ITfEditSession = Edit {
+                        state: state.clone(),
+                        ctx: context.clone(),
+                        key: Key::Pick(idx),
+                        eaten: Rc::new(Cell::default()),
+                    }
+                    .into();
+                    let sync_res = unsafe {
+                        context.RequestEditSession(
+                            state.client.get(),
+                            &session,
+                            TF_ES_SYNC | TF_ES_READWRITE,
+                        )
+                    };
+                    state.busy.set(false);
+                    let need_async = matches!(
+                        sync_res,
+                        Ok(hr) if hr == TS_E_SYNCHRONOUS
+                    ) || matches!(
+                        sync_res,
+                        Err(ref e) if e.code() == TS_E_SYNCHRONOUS
+                    );
+                    if need_async {
+                        let _ = unsafe {
+                            context.RequestEditSession(
+                                state.client.get(),
+                                &session,
+                                TF_ES_ASYNC | TF_ES_READWRITE,
+                            )
+                        };
+                    }
                 }
-                let session: ITfEditSession = Edit {
-                    state: state.clone(),
-                    ctx: context.clone(),
-                    key: Key::Pick(idx),
-                    eaten: Rc::new(Cell::default()),
+            },
+            move || {
+                let state = refresh_handle.upgrade()?;
+                if let Some(rect) =
+                    state.request_reposition(&refresh_ctx, TF_ES_READ | TF_ES_SYNC)
+                {
+                    return Some(rect);
                 }
-                .into();
-                let _ = unsafe {
-                    context.RequestEditSession(
-                        state.client.get(),
-                        &session,
-                        TF_ES_SYNC | TF_ES_READWRITE,
-                    )
-                }
-                .and_then(|hr| hr.ok());
-                state.busy.set(false);
-            }
-        });
+                let owner = crate::popup::editor_window(&refresh_ctx)?;
+                let view_hwnd = unsafe {
+                    refresh_ctx
+                        .GetActiveView()
+                        .and_then(|v| v.GetWnd())
+                        .unwrap_or_default()
+                };
+                crate::popup::fallback_live_caret(owner, view_hwnd)
+            },
+        );
         if field != Field::Protected && text.len() >= 3 && crate::config::enabled("AiSuggestions") {
             popup.schedule_review(prev.unwrap_or_default());
         }
@@ -1248,6 +1427,7 @@ impl ITfEditSession_Impl for Edit_Impl {
         }
         if self.key == Key::Leave {
             self.state.prev_arabic.take();
+            self.state.unadvise_layout();
             if let Some(word) = current {
                 unsafe { word.composition.EndComposition(ec)? }
             }
@@ -1283,9 +1463,10 @@ impl ITfEditSession_Impl for Edit_Impl {
             if self.key == Key::English {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = tx.send(vec!["ENG   ·   One word".to_string()]);
-                self.state
-                    .english
-                    .replace(Some((ctx.clone(), Popup::new(ctx, ec, "", rx, |_| {}))));
+                self.state.english.replace(Some((
+                    ctx.clone(),
+                    Popup::new(ctx, ec, None, None, "", rx, |_| {}, || None),
+                )));
                 self.state.bypass.set(true);
                 self.eaten.set(true);
                 return Ok(());
@@ -1296,11 +1477,12 @@ impl ITfEditSession_Impl for Edit_Impl {
                 }
                 let mut utf16 = [0u16; 2];
                 let encoded = c.encode_utf16(&mut utf16);
-                let r = ctx.cast::<ITfInsertAtSelection>()?.InsertTextAtSelection(
-                    ec,
-                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
-                    encoded,
-                )?;
+                let r = match ctx.cast::<ITfInsertAtSelection>().and_then(|ins| {
+                    ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), encoded)
+                }) {
+                    Ok(r) => r,
+                    Err(_) => replace_range_text(ctx, ec, &sel, &c.to_string())?,
+                };
                 self.eaten.set(true);
                 return caret(ctx, ec, r);
             }
@@ -1349,18 +1531,26 @@ impl ITfEditSession_Impl for Edit_Impl {
             }
             self.state.clear_undo();
             if let Some(w) = &current {
-                let range = w.composition.GetRange()?;
-                let mut old = [0u16; crate::LIMIT + 1];
-                let mut len = 0;
-                range.GetText(ec, 0, &mut old, &mut len)?;
-                if !sel.IsEqualStart(ec, &range, TF_ANCHOR_END)?.as_bool()
-                    || !sel.IsEqualEnd(ec, &range, TF_ANCHOR_END)?.as_bool()
-                    || !w
-                        .text
-                        .encode_utf16()
-                        .eq(old.iter().take(len as usize).copied())
-                {
-                    w.composition.EndComposition(ec)?;
+                let still_valid = (|| -> Result<bool> {
+                    let range = w.composition.GetRange()?;
+                    let mut old = [0u16; crate::LIMIT + 1];
+                    let mut len = 0;
+                    range.GetText(ec, 0, &mut old, &mut len)?;
+                    if !sel.IsEqualStart(ec, &range, TF_ANCHOR_END)?.as_bool()
+                        || !sel.IsEqualEnd(ec, &range, TF_ANCHOR_END)?.as_bool()
+                    {
+                        return Ok(false);
+                    }
+                    let actual = old
+                        .iter()
+                        .take(len as usize)
+                        .copied()
+                        .filter(|&u| !is_bidi_mark(u));
+                    Ok(w.text.encode_utf16().eq(actual))
+                })()
+                .unwrap_or(false);
+                if !still_valid {
+                    let _ = w.composition.EndComposition(ec);
                     current = None;
                 }
             }
@@ -1368,6 +1558,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 match self.key {
                     Key::Cancel => {
                         self.state.prev_arabic.take();
+                        self.state.unadvise_layout();
                         self.eaten.set(true);
                         return w.composition.EndComposition(ec);
                     }
@@ -1442,6 +1633,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                                 self.state.prev_arabic.replace(Some((ctx.clone(), next)));
                             }
                             composition.EndComposition(ec)?;
+                            self.state.unadvise_layout();
                             if top != raw_text {
                                 let mut original = raw_text;
                                 if let Some(c) = suffix {
@@ -1472,14 +1664,19 @@ impl ITfEditSession_Impl for Edit_Impl {
                 range.SetText(ec, 0, &w.text.encode_utf16().collect::<Vec<_>>())?;
                 self.eaten.set(true);
                 if w.text.is_empty() {
+                    self.state.unadvise_layout();
                     return w.composition.EndComposition(ec);
                 }
+                let prev_anchor = w.pending.exact_origin();
+                let comp_range = w.composition.GetRange().ok();
                 caret(ctx, ec, range)?;
-                w.pending = self.popup(ec, &w.text, field)?;
+                w.pending = self.popup(ec, comp_range.as_ref(), prev_anchor, &w.text, field)?;
                 self.state.word.replace(Some(w));
             } else if let Key::Type(ch) = self.key {
-                let insert: ITfInsertAtSelection = ctx.cast()?;
-                let range = insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
+                let range = ctx
+                    .cast::<ITfInsertAtSelection>()
+                    .and_then(|insert| insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]))
+                    .or_else(|_| sel.Clone())?;
                 let sink: ITfCompositionSink = Termination(Rc::downgrade(&self.state)).into();
                 let composition = ctx
                     .cast::<ITfContextComposition>()?
@@ -1490,9 +1687,10 @@ impl ITfEditSession_Impl for Edit_Impl {
                     return Err(error);
                 }
                 self.eaten.set(true);
+                let comp_range = composition.GetRange().ok();
                 caret(ctx, ec, range)?;
                 let text = ch.to_string();
-                let pending = self.popup(ec, &text, field)?;
+                let pending = self.popup(ec, comp_range.as_ref(), None, &text, field)?;
                 self.state.word.replace(Some(Word {
                     ctx: ctx.clone(),
                     composition,
@@ -1511,6 +1709,18 @@ fn franco_and_boundaries() {
     assert_eq!(decode(0x20, false, false, true), Some(Key::Boundary(' ')));
     assert_eq!(decode(0x20, false, false, false), None);
     assert_eq!(decode(0x12, false, false, true), None);
+}
+
+#[test]
+fn protected_input_scopes_are_blocked() {
+    assert!(is_protected_input_scope(IS_PASSWORD));
+    assert!(is_protected_input_scope(IS_PRIVATE));
+    assert!(is_protected_input_scope(IS_NUMERIC_PASSWORD));
+    assert!(is_protected_input_scope(IS_NUMERIC_PIN));
+    assert!(is_protected_input_scope(IS_ALPHANUMERIC_PIN));
+    assert!(is_protected_input_scope(IS_ALPHANUMERIC_PIN_SET));
+    assert!(!is_protected_input_scope(IS_DEFAULT));
+    assert!(!is_protected_input_scope(IS_SEARCH));
 }
 
 #[test]

@@ -1,11 +1,11 @@
 # Engine Performance
 
-The offline benchmark uses the 160 inputs in [the test corpus](../tests/corpus.txt) against Araglyph 0.4.2's built-in dictionary of **1,979 entries**, **6,342 spelling variants**, **378 context pairs**, and **142,798 Arabic frequency entries** (with prefix-guided dictionary beam search).
+The offline benchmark uses the 160 inputs in [the test corpus](../tests/corpus.txt) against Araglyph 0.4.3's built-in dictionary of **1,979 entries**, **6,342 spelling variants**, **378 context pairs**, and **142,798 Arabic frequency entries** (with prefix-guided dictionary beam search).
 
-| Araglyph 0.4.2 offline engine | Startup | Median (p50) | 95th percentile (p95) | Empty results |
+| Araglyph 0.4.3 offline engine | Startup | Median (p50) | 95th percentile (p95) | Empty results |
 | --- | ---: | ---: | ---: | ---: |
-| x64 (`x86_64-pc-windows-gnullvm`) | 13.42 ms | 47 µs | 246 µs | 0 |
-| x86 (`i686-pc-windows-gnullvm`) | 13.16 ms | 77 µs | 452 µs | 0 |
+| x64 (`x86_64-pc-windows-gnullvm`) | 12.17 ms | 46 µs | 203 µs | 0 |
+| x86 (`i686-pc-windows-gnullvm`) | 11.71 ms | 58 µs | 237 µs | 0 |
 
 Both architectures returned **1,110 candidates** across all 160 queries with **0 empty results**. The benchmark measures pure offline engine latency; Windows TSF routing, candidate popup rendering, and host application latency are outside its scope.
 

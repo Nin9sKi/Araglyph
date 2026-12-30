@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.3 — Near-Word Suggestions & Universal App Compatibility (Word, PowerPoint & More)
+
+### Suggestion Menu Placement
+- **Near-word anchoring & layout tracking:** Reworked candidate popup positioning to track active word coordinates via `ITfTextLayoutSink::OnLayoutChange` and post-layout read-only TSF refreshes, keeping suggestions directly next to the typed word instead of drifting or jumping away when an app hasn't finished laying out newly typed text yet.
+- **No more mouse-pointer jumps:** Removed the mouse-cursor (`GetCursorPos`) fallback, preserved confirmed word coordinates across keystrokes of the same word, fixed `(0, 0)` Win32 caret rejection, accepted clipped single-line and large-font (e.g. PowerPoint heading) rects, and added safe post-layout MSAA caret (`OBJID_CARET`) fallback.
+
+### Universal App & Microsoft Office Support
+- **Microsoft Word, PowerPoint, and universal desktop app support:** Fixed input-scope handling (`GUID_PROP_INPUTSCOPE` returning `E_NOTIMPL` / `E_FAIL`) that previously prevented Araglyph from typing in Microsoft Word, PowerPoint, Excel, Outlook, OneNote, Notepad++/Scintilla, Qt/Telegram, WPF, Java, LibreOffice, and other native or CUAS apps — while keeping disk learning disabled in unverified fields (`Field::NoLearning`) and keeping all password, PIN, private, read-only, disabled, and secure-mode protections intact.
+- **Broader host resilience:** Added `ITfInsertAtSelection` fallback to selection ranges for partial TSF hosts, BiDi-safe active composition checks, async fallback when clicking candidates in momentarily locked hosts, immediate composition cleanup when switching between text boxes (such as PowerPoint slides and notes), and owned/UWP window resolution for dialogs and embedded panes.
+- **Persistent Windows taskbar icon across upgrades:** Pointed the registered Windows TSF profile icon permanently to `Araglyph.exe` (instead of versioned DLLs moved aside on upgrade) and refreshed the profile and Windows Shell icon cache during upgrades so the Araglyph icon stays visible in the taskbar language indicator instead of falling back to `ع`.
+- Updated 32-bit and 64-bit TSF services (`araglyph32-043.dll`, `araglyph64-043.dll`); fully compatible with the existing optional Language Pack without reinstalling it.
+
 ## 0.4.2 — Smarter Arabic Engine, Optional Offline AI Suggestions, Arabic UI & Language Tools
 
 ### Transliteration Engine & Egyptian Chat

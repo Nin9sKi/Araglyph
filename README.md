@@ -12,10 +12,10 @@
 <p align="center">
   <a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe"><img src="assets/branding/download-windows.svg" alt="Download Araglyph for Windows" width="384"></a>
 </p>
-<p align="center"><small>Windows 10 and 11 · x64 · 100% Offline · Free for personal use<br><a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe">Download latest Araglyph-Setup.exe (v0.4.2)</a> · <a href="https://github.com/Nin9sKi/Araglyph/releases/latest">Optional Language Pack (AI)</a> · <a href="SHA256SUMS">Verify SHA-256 Checksum</a> · <a href="#installation">Installation steps</a></small></p>
+<p align="center"><small>Windows 10 and 11 · x64 · 100% Offline · Free for personal use<br><a href="https://github.com/Nin9sKi/Araglyph/releases/latest/download/Araglyph-Setup.exe">Download latest Araglyph-Setup.exe (v0.4.3)</a> · <a href="https://github.com/Nin9sKi/Araglyph/releases/latest">Optional Language Pack (AI)</a> · <a href="SHA256SUMS">Verify SHA-256 Checksum</a> · <a href="#installation">Installation steps</a></small></p>
 
 <p align="center">
-  <img alt="Version 0.4.2" src="https://img.shields.io/badge/version-0.4.2-00D8F0">
+  <img alt="Version 0.4.3" src="https://img.shields.io/badge/version-0.4.3-00D8F0">
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
   <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-native-orange">
   <img alt="Offline" src="https://img.shields.io/badge/engine-offline-2EA44F">
@@ -111,7 +111,7 @@ If you want **offline AI-powered suggestions** while typing and **offline AI Lan
 
 Unsigned installers may trigger Windows SmartScreen. Only use trusted files and verify published checksums before running.
 
-> **Verification status** · Version **0.4.2** is built and verified on Windows 11 x64 with zero compiler warnings: 30/30 library tests and 8/8 suggestion tests per architecture (including held-Backspace TSF testing, 41 definite-article/long Arabic word tests, expressive Egyptian chat cases, and all 8 optional typing features), 3/3 desktop app unit tests, 6/6 warm local Qwen3-4B context ranking checks (0.31–0.56 s each), all 6 offline Language Pack tool tests, English + Arabic UI smoke tests, and PE audits confirming zero network imports in both TSF DLLs. Live upgrade testing of v0.4.2 over prior installations, interactive third-party app typing checks, Windows 10 clean-VM checks, and Windows Defender scanning of the unsigned 0.4.2 installer remain open checks. See [TEST_STATUS.md](TEST_STATUS.md) for full details.
+> **Verification status** · Version **0.4.3** is built and verified on Windows 11 x64 with zero compiler warnings: 32/32 library tests and 8/8 suggestion tests per architecture (including multi-monitor/large-heading anchor validation, layout-reposition promotion, protected input-scope checks, held-Backspace TSF testing, 41 definite-article/long Arabic word tests, expressive Egyptian chat cases, and all 8 optional typing features), 3/3 desktop app unit tests, English + Arabic UI smoke test (`--smoke`), and PE audits confirming zero network imports in both TSF DLLs (`araglyph64-043.dll`, `araglyph32-043.dll`). Live upgrade testing of v0.4.3 over prior installations, interactive third-party app typing checks across Office/browsers/chat apps, Windows 10 clean-VM checks, and Windows Defender scanning of the unsigned 0.4.3 installer remain open checks. See [TEST_STATUS.md](TEST_STATUS.md) for full details.
 
 ## License
 
@@ -124,6 +124,13 @@ This is not an OSI-approved open-source license. Previously granted license righ
 **Copyright © 2026 I.Y. (Nin9sKi). All rights reserved.**
 
 ## Features
+
+### What's new in v0.4.3
+
+- **Suggestions stay right next to the word:** Reworked popup positioning with live TSF layout tracking (`ITfTextLayoutSink::OnLayoutChange`), post-layout coordinate refreshes, MSAA caret (`OBJID_CARET`) fallback, large-heading and multi-monitor support, and removal of the mouse-pointer fallback so the suggestion menu stays anchored right beside the word you are typing.
+- **Works in Microsoft Word, PowerPoint, and virtually every Windows app:** Fixed input-scope handling for native TSF and CUAS applications that do not advertise optional `GUID_PROP_INPUTSCOPE` metadata (including Word, PowerPoint, Excel, Outlook, OneNote, Notepad++, Qt/Telegram, WPF, Java, LibreOffice, and Electron/custom editors), while preserving full password, PIN, private, read-only, and secure-mode protection.
+- **Smoother multi-box & Office editing:** Added graceful fallbacks for partial TSF hosts, clean composition resets when switching between text boxes (such as PowerPoint slides and notes), and support for owned dialogs and UWP/Office panes.
+- **Persistent taskbar language icon across upgrades:** Registered the Windows input profile icon against permanent `Araglyph.exe` and refreshed the shell icon cache on upgrade so the Araglyph icon stays visible in the Windows taskbar instead of reverting to `ع`.
 
 ### What's new in v0.4.2
 
@@ -258,13 +265,13 @@ flowchart LR
 
 ### Recorded engine benchmarks
 
-The [performance report](reports/performance.md) records the verified offline v0.4.2 measurements on the 160-query corpus against the expanded dictionary (1,979 entries, 6,342 variants, 378 context pairs + 142,798-word Arabic frequency table):
+The [performance report](reports/performance.md) records the verified offline v0.4.3 measurements on the 160-query corpus against the expanded dictionary (1,979 entries, 6,342 variants, 378 context pairs + 142,798-word Arabic frequency table):
 
-| Metric (v0.4.2 offline engine) | x64 | x86 |
+| Metric (v0.4.3 offline engine) | x64 | x86 |
 | --- | ---: | ---: |
-| Engine initialization | 13.42 ms | 13.16 ms |
-| Median query latency (p50) | 47 µs | 77 µs |
-| 95th percentile latency (p95) | 246 µs | 452 µs |
+| Engine initialization | 12.17 ms | 11.71 ms |
+| Median query latency (p50) | 46 µs | 58 µs |
+| 95th percentile latency (p95) | 203 µs | 237 µs |
 | Empty results | 0 | 0 |
 
 When the optional Language Pack is installed and **AI suggestions** is enabled, the warm local Qwen3-4B worker loads once (~2.8 s on a 12-thread CPU) and scores contextual candidate menus in **0.31–0.56 s** per paused word without ever blocking keystrokes. Measurements vary by hardware and system load.
@@ -304,7 +311,7 @@ To include the native Windows RichEdit TSF integration tests:
 .\scripts\build.ps1 -Interactive
 ```
 
-The build script generates `dist\Araglyph-Setup.exe` and an identical versioned copy `dist\Araglyph-Setup-0.4.2.exe`, alongside the binaries, linguistic data, and `dist\SHA256SUMS`.
+The build script generates `dist\Araglyph-Setup.exe` and an identical versioned copy `dist\Araglyph-Setup-0.4.3.exe`, alongside the binaries, linguistic data, and `dist\SHA256SUMS`.
 
 To build the **optional Language Pack** installer separately from pinned, checksum-verified inputs (`Araglyph-Language-Pack.exe` + both `.bin` files):
 

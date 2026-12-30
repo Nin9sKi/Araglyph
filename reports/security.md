@@ -1,6 +1,6 @@
 # Privacy and Security
 
-Araglyph runs its transliteration engine, candidate ranking, personal shortcuts, typo correction, and optional learning 100% locally. Typing never requires an internet connection and the 32-bit and 64-bit TSF input DLLs (`araglyph32-042.dll`, `araglyph64-042.dll`) make zero network calls and contain zero network DLL imports.
+Araglyph runs its transliteration engine, candidate ranking, personal shortcuts, typo correction, and optional learning 100% locally. Typing never requires an internet connection and the 32-bit and 64-bit TSF input DLLs (`araglyph32-043.dll`, `araglyph64-043.dll`) make zero network calls and contain zero network DLL imports.
 
 ## Input Protection
 The input service refuses secure-mode contexts (`TF_TMF_SECUREMODE`) and checks for read-only controls, disabled TSF compartments, password styles/masks (`ES_PASSWORD`, `EM_GETPASSWORDCHAR`), and private/password input scopes (`IS_PASSWORD`, `IS_PRIVATE`, `IS_NUMERIC_PASSWORD`, `IS_NUMERIC_PIN`, `IS_ALPHANUMERIC_PIN`). In hosted editors that omit `GUID_PROP_INPUTSCOPE`, Araglyph requires an active focused editor with enabled TSF compartments and keeps disk learning strictly disabled (`Field::NoLearning`).

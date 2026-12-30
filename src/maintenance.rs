@@ -15,12 +15,12 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Com::*, LibraryLoader::*, Registry::*},
-        UI::{Input::KeyboardAndMouse::*, TextServices::*},
+        UI::{Input::KeyboardAndMouse::*, Shell::*, TextServices::*},
     },
     core::*,
 };
 
-pub const DLL_VER: &str = "042";
+pub const DLL_VER: &str = "043";
 pub const PROFILE_NAME: &str = "Araglyph";
 
 thread_local! {
@@ -144,6 +144,7 @@ pub fn switcher(enable: bool) -> Result<()> {
                     )
                 }));
             }
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
             Ok(())
         })();
         FreeLibrary(lib)?;

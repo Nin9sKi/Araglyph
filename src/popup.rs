@@ -16,8 +16,9 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, GdiPlus as gp},
-        System::LibraryLoader::*,
+        System::{LibraryLoader::*, Variant::VARIANT},
         UI::{
+            Accessibility::{AccessibleObjectFromWindow, IAccessible},
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
             Input::{
@@ -48,11 +49,31 @@ fn ensure_gdiplus() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Anchor {
+    Exact(RECT),
+    Fallback(RECT),
+}
+
+impl Anchor {
+    fn rect(self) -> RECT {
+        match self {
+            Self::Exact(r) | Self::Fallback(r) => r,
+        }
+    }
+
+    fn is_exact(self) -> bool {
+        matches!(self, Self::Exact(_))
+    }
+}
+
 pub struct Popup(Rc<Menu>);
 
 struct Menu {
     hwnd: Cell<HWND>,
-    origin: RECT,
+    origin: Cell<Anchor>,
+    needs_refresh: Cell<bool>,
+    refresh_tries: Cell<u8>,
     owner: HWND,
     raw_text: String,
     row: i32,
@@ -71,6 +92,7 @@ struct Menu {
     hover: Cell<Option<usize>>,
     ticks: Cell<u32>,
     choose: Box<dyn Fn(usize)>,
+    refresh: Box<dyn Fn() -> Option<RECT>>,
     dark: bool,
     pick_mode: u32,
     horizontal: bool,
@@ -80,18 +102,22 @@ struct Menu {
 }
 
 impl Popup {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &ITfContext,
         ec: u32,
+        comp_range: Option<&ITfRange>,
+        prev_anchor: Option<RECT>,
         raw_text: &str,
         rx: Receiver<Vec<String>>,
         choose: impl Fn(usize) + 'static,
+        refresh: impl Fn() -> Option<RECT> + 'static,
     ) -> Self {
         let owner = editor_window(ctx).unwrap_or_default();
         let pos = if owner.is_invalid() {
             None
         } else {
-            position(ctx, ec, owner)
+            position(ctx, ec, comp_range, prev_anchor, owner)
         };
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
         let size = crate::config::number("CandidateSize", 16).clamp(14, 36) as i32;
@@ -108,9 +134,12 @@ impl Popup {
         } else {
             (if pick_mode == 1 { 208 } else { 192 }) + (size - 16).max(0) * 4
         };
+        let (anchor, needs_refresh) = pos.unwrap_or((Anchor::Fallback(RECT::default()), false));
         let menu = Rc::new(Menu {
             hwnd: Cell::default(),
-            origin: pos.unwrap_or_default(),
+            origin: Cell::new(anchor),
+            needs_refresh: Cell::new(needs_refresh),
+            refresh_tries: Cell::new(0),
             owner,
             raw_text: raw_text.to_owned(),
             row: (size + 11) * dpi / 96,
@@ -129,6 +158,7 @@ impl Popup {
             hover: Cell::new(None),
             ticks: Cell::new(0),
             choose: Box::new(choose),
+            refresh: Box::new(refresh),
             dark: crate::config::dark(),
             pick_mode,
             horizontal,
@@ -138,13 +168,17 @@ impl Popup {
         });
         if pos.is_some()
             && crate::config::number("Candidates", 1) != 0
-            && unsafe { IsWindowVisible(owner).as_bool() }
+            && is_active_owner(owner)
         {
             if let Err(error) = create(&menu) {
                 crate::config::status("Menu", error.code());
             } else {
-                // Some hosts coalesce low-priority timer events while typing.
-                menu.poll();
+                // Only show immediately if we already have an exact anchor;
+                // otherwise let the 15ms post-layout timer / OnLayoutChange
+                // resolve the exact word coordinates first to prevent jumping.
+                if menu.origin.get().is_exact() {
+                    menu.poll_initial();
+                }
             }
         }
         Self(menu)
@@ -153,7 +187,7 @@ impl Popup {
     pub fn notice(ctx: &ITfContext, ec: u32, text: &str) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = tx.send(vec![text.to_owned()]);
-        let popup = Self::new(ctx, ec, "", rx, |_| {});
+        let popup = Self::new(ctx, ec, None, None, "", rx, |_| {}, || None);
         let hwnd = popup.0.hwnd.get();
         if !hwnd.is_invalid() {
             unsafe {
@@ -161,6 +195,21 @@ impl Popup {
             }
         }
         popup
+    }
+
+    pub fn exact_origin(&self) -> Option<RECT> {
+        match self.0.origin.get() {
+            Anchor::Exact(r) => Some(r),
+            Anchor::Fallback(_) => None,
+        }
+    }
+
+    pub fn reposition(&self, rect: RECT) {
+        self.0.origin.set(Anchor::Exact(rect));
+        self.0.needs_refresh.set(false);
+        if self.0.items.get().is_some() {
+            self.0.show();
+        }
     }
 
     pub fn schedule_review(&self, history: String) {
@@ -217,45 +266,96 @@ impl Drop for Popup {
     }
 }
 
+pub(crate) fn is_active_owner(owner: HWND) -> bool {
+    unsafe {
+        if owner.is_invalid() || !IsWindowVisible(owner).as_bool() || IsIconic(owner).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        fg == owner
+            || GetAncestor(owner, GA_ROOT) == fg
+            || GetAncestor(owner, GA_ROOTOWNER) == fg
+            || GetAncestor(fg, GA_ROOTOWNER) == owner
+    }
+}
+
 // Hosted editors can focus a hidden child or a different child from the
-// TSF view. Keep all placement within the active top-level editor window.
+// TSF view (including UWP ApplicationFrameWindow, Office dialogs, and
+// PowerPoint/Word embedded panes). Resolve the active visible top-level window.
 pub(crate) fn editor_window(ctx: &ITfContext) -> Option<HWND> {
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.is_invalid() || IsIconic(foreground).as_bool() {
             return None;
         }
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
         let view = ctx
             .GetActiveView()
             .and_then(|v| v.GetWnd())
             .unwrap_or_default();
         let focus = GetFocus();
-        if GetWindowThreadProcessId(foreground, None)
-            == windows::Win32::System::Threading::GetCurrentThreadId()
+        if GetWindowThreadProcessId(foreground, None) == tid
             && IsWindowVisible(foreground).as_bool()
             && (!focus.is_invalid() || !view.is_invalid())
         {
             return Some(foreground);
         }
         for hwnd in [view, focus] {
-            if hwnd.is_invalid()
-                || GetWindowThreadProcessId(hwnd, None)
-                    != windows::Win32::System::Threading::GetCurrentThreadId()
-            {
+            if hwnd.is_invalid() || GetWindowThreadProcessId(hwnd, None) != tid {
                 continue;
             }
             let root = GetAncestor(hwnd, GA_ROOT);
-            if root == foreground && IsWindowVisible(root).as_bool() {
-                return Some(root);
+            let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+            for candidate in [root, root_owner, foreground] {
+                if !candidate.is_invalid()
+                    && IsWindowVisible(candidate).as_bool()
+                    && !IsIconic(candidate).as_bool()
+                    && (candidate == foreground
+                        || GetAncestor(candidate, GA_ROOTOWNER) == foreground
+                        || GetAncestor(foreground, GA_ROOTOWNER) == candidate)
+                {
+                    return Some(candidate);
+                }
             }
         }
         None
     }
 }
 
-// IMM hosts often supply candidate coordinates even when GetTextExt
-// reports no layout. Read their client point without changing the IME.
-pub(crate) fn ime_point(hwnd: HWND) -> Option<POINT> {
+fn valid_rect(mut r: RECT, bounds: RECT, dpi: i32) -> Option<RECT> {
+    if r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0 {
+        return None;
+    }
+    let line_h = (20 * dpi / 96).max(16);
+    if r.bottom == r.top {
+        r.bottom = r.top + line_h;
+    }
+    let max_h = (512 * dpi / 96).max(320);
+    if r.bottom <= r.top || r.bottom - r.top > max_h {
+        return None;
+    }
+    let margin = (32 * dpi / 96).max(24);
+    let min_x = bounds.left - margin;
+    let max_x = bounds.right + margin;
+    let min_y = bounds.top - margin;
+    let max_y = bounds.bottom + margin;
+    let x_ok = (r.left >= min_x && r.left <= max_x) || (r.right >= min_x && r.right <= max_x);
+    let y_ok = r.bottom >= min_y && r.top <= max_y;
+    if !x_ok || !y_ok {
+        return None;
+    }
+    if r.right <= r.left {
+        r.right = r.left + 1;
+    }
+    Some(r)
+}
+
+// IMM hosts often supply candidate/composition coordinates even when GetTextExt
+// reports no layout. Read their client coordinates without altering the IME.
+fn ime_rect(hwnd: HWND, bounds: RECT, dpi: i32) -> Option<RECT> {
     unsafe {
         if hwnd.is_invalid()
             || GetWindowThreadProcessId(hwnd, None)
@@ -269,31 +369,275 @@ pub(crate) fn ime_point(hwnd: HWND) -> Option<POINT> {
         }
         let mut candidate = CANDIDATEFORM::default();
         let mut composition = COMPOSITIONFORM::default();
-        let point = if ImmGetCandidateWindow(imc, 0, &mut candidate).as_bool()
+        let client_rect = if ImmGetCandidateWindow(imc, 0, &mut candidate).as_bool()
             && candidate.dwStyle & (CFS_CANDIDATEPOS | CFS_EXCLUDE) != 0
         {
-            Some(candidate.ptCurrentPos)
+            if candidate.dwStyle & CFS_EXCLUDE != 0
+                && candidate.rcArea.bottom > candidate.rcArea.top
+            {
+                Some(candidate.rcArea)
+            } else {
+                Some(RECT {
+                    left: candidate.ptCurrentPos.x,
+                    top: candidate.ptCurrentPos.y,
+                    right: candidate.ptCurrentPos.x + 1,
+                    bottom: candidate.ptCurrentPos.y,
+                })
+            }
         } else if ImmGetCompositionWindow(imc, &mut composition).as_bool()
-            && composition.dwStyle & (CFS_POINT | CFS_FORCE_POSITION) != 0
+            && composition.dwStyle & (CFS_POINT | CFS_FORCE_POSITION | CFS_RECT) != 0
         {
-            Some(composition.ptCurrentPos)
+            if composition.dwStyle & CFS_RECT != 0
+                && composition.rcArea.bottom > composition.rcArea.top
+            {
+                Some(composition.rcArea)
+            } else {
+                Some(RECT {
+                    left: composition.ptCurrentPos.x,
+                    top: composition.ptCurrentPos.y,
+                    right: composition.ptCurrentPos.x + 1,
+                    bottom: composition.ptCurrentPos.y,
+                })
+            }
         } else {
             None
         };
         let _ = ImmReleaseContext(hwnd, imc);
-        let mut p = point?;
+        let rc = client_rect?;
         let mut area = RECT::default();
         GetClientRect(hwnd, &mut area).ok()?;
-        if p.x < 0
-            || p.y < 0
-            || p.x >= area.right
-            || p.y >= area.bottom
-            || (p.x == 0 && p.y == 0)
-            || !ClientToScreen(hwnd, &mut p).as_bool()
+        if rc.left < 0
+            || rc.top < 0
+            || rc.left >= area.right
+            || rc.top >= area.bottom
+            || (rc.left == 0 && rc.top == 0 && rc.bottom <= rc.top)
         {
             return None;
         }
-        Some(p)
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right.max(rc.left + 1),
+            y: rc.bottom.max(rc.top),
+        };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            return None;
+        }
+        valid_rect(
+            RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            },
+            bounds,
+            dpi,
+        )
+    }
+}
+
+fn gui_caret(bounds: RECT, dpi: i32) -> Option<RECT> {
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+            &mut info,
+        )
+        .is_err()
+            || info.hwndCaret.is_invalid()
+        {
+            return None;
+        }
+        let rc = info.rcCaret;
+        if rc.bottom <= rc.top && rc.right <= rc.left {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right.max(rc.left + 1),
+            y: rc.bottom.max(rc.top + (16 * dpi / 96).max(16)),
+        };
+        if !ClientToScreen(info.hwndCaret, &mut tl).as_bool()
+            || !ClientToScreen(info.hwndCaret, &mut br).as_bool()
+        {
+            return None;
+        }
+        valid_rect(
+            RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            },
+            bounds,
+            dpi,
+        )
+    }
+}
+
+// Queries MSAA OBJID_CARET (used by Word, PowerPoint, Excel, Firefox, Scintilla, WPF).
+// Must only be called outside synchronous TSF DoEditSession to avoid host WndProc re-entrancy.
+fn accessible_caret(owner: HWND, view_hwnd: HWND, bounds: RECT, dpi: i32) -> Option<RECT> {
+    unsafe {
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        let focus = GetFocus();
+        let mut tried = [HWND::default(); 3];
+        let mut tried_len = 0usize;
+        for hwnd in [focus, view_hwnd, owner] {
+            if hwnd.is_invalid() || GetWindowThreadProcessId(hwnd, None) != tid {
+                continue;
+            }
+            if tried[..tried_len].contains(&hwnd) {
+                continue;
+            }
+            tried[tried_len] = hwnd;
+            tried_len += 1;
+
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            if AccessibleObjectFromWindow(
+                hwnd,
+                OBJID_CARET.0 as u32,
+                &IAccessible::IID,
+                &mut raw,
+            )
+            .is_err()
+                || raw.is_null()
+            {
+                continue;
+            }
+            let acc = IAccessible::from_raw(raw);
+            let mut x = 0i32;
+            let mut y = 0i32;
+            let mut cx = 0i32;
+            let mut cy = 0i32;
+            let child = VARIANT::from(0i32); // CHILDID_SELF
+            let max_caret_w = (64 * dpi / 96).max(48);
+            if acc
+                .accLocation(&mut x, &mut y, &mut cx, &mut cy, &child)
+                .is_ok()
+                && (cx > 0 || cy > 0)
+                && cx <= max_caret_w
+            {
+                let line_h = (20 * dpi / 96).max(16);
+                let rect = RECT {
+                    left: x,
+                    top: y,
+                    right: x + cx.max(1),
+                    bottom: y + cy.max(line_h),
+                };
+                if let Some(valid) = valid_rect(rect, bounds, dpi) {
+                    return Some(valid);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn fallback_live_caret(owner: HWND, view_hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if owner.is_invalid() {
+            return None;
+        }
+        let mut bounds = RECT::default();
+        GetWindowRect(owner, &mut bounds).ok()?;
+        let dpi = GetDpiForWindow(owner).max(96) as i32;
+        if let Some(r) = gui_caret(bounds, dpi) {
+            return Some(r);
+        }
+        if let Some(r) = accessible_caret(owner, view_hwnd, bounds, dpi) {
+            return Some(r);
+        }
+        for hwnd in [GetFocus(), view_hwnd, owner] {
+            if let Some(r) = ime_rect(hwnd, bounds, dpi) {
+                return Some(r);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn text_ext_rect(
+    ctx: &ITfContext,
+    ec: u32,
+    comp_range: Option<&ITfRange>,
+    owner: HWND,
+) -> Option<RECT> {
+    unsafe {
+        let mut bounds = RECT::default();
+        GetWindowRect(owner, &mut bounds).ok()?;
+        let dpi = GetDpiForWindow(owner).max(96) as i32;
+        let single_line_max = (160 * dpi / 96).max(120);
+        let word_width_max = (400 * dpi / 96).max(320);
+        let view = ctx.GetActiveView().ok()?;
+        let sel = crate::tsf::selection(ctx, ec).ok();
+
+        let query = |range: &ITfRange, allow_clipped: bool, anchor_right: bool| -> Option<RECT> {
+            let mut r = RECT::default();
+            let mut clipped = BOOL::default();
+            if view.GetTextExt(ec, range, &mut r, &mut clipped).is_err() {
+                return None;
+            }
+            if clipped.as_bool() && !allow_clipped {
+                return None;
+            }
+            let mut valid = valid_rect(r, bounds, dpi)?;
+            if anchor_right && valid.right > valid.left {
+                valid.left = valid.right;
+                valid.right = valid.left + 1;
+            }
+            Some(valid)
+        };
+
+        for allow_clipped in [false, true] {
+            // 1. Prefer the full active composition range when single-line and word-sized
+            //    so the popup stays anchored right beneath the start of the word without drifting.
+            if let Some(comp) = comp_range
+                && let Some(r) = query(comp, allow_clipped, false)
+                && r.bottom - r.top <= single_line_max
+                && r.right - r.left <= word_width_max
+            {
+                return Some(r);
+            }
+            // 2. Try collapsed selection caret, then preceding character (for hosts that
+            //    return no layout on an empty caret range).
+            if let Some(ref sel_range) = sel {
+                if let Some(r) = query(sel_range, allow_clipped, false) {
+                    return Some(r);
+                }
+                if let Ok(prev) = sel_range.Clone() {
+                    let mut shifted = 0;
+                    if prev.ShiftStart(ec, -1, &mut shifted, std::ptr::null()).is_ok()
+                        && shifted != 0
+                        && let Some(r) = query(&prev, allow_clipped, true)
+                    {
+                        return Some(r);
+                    }
+                }
+            }
+            // 3. Try composition start anchor, then full composition even for tall headings
+            //    (e.g. large PowerPoint titles).
+            if let Some(comp) = comp_range {
+                if let Ok(start) = comp.Clone()
+                    && start.Collapse(ec, TF_ANCHOR_START).is_ok()
+                    && let Some(r) = query(&start, allow_clipped, false)
+                {
+                    return Some(r);
+                }
+                if let Some(r) = query(comp, allow_clipped, false) {
+                    return Some(r);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -322,110 +666,60 @@ fn fallback_anchor(bounds: RECT, view: Option<RECT>) -> Option<RECT> {
     })
 }
 
-fn position(ctx: &ITfContext, ec: u32, owner: HWND) -> Option<RECT> {
+fn position(
+    ctx: &ITfContext,
+    ec: u32,
+    comp_range: Option<&ITfRange>,
+    prev_anchor: Option<RECT>,
+    owner: HWND,
+) -> Option<(Anchor, bool)> {
     unsafe {
         let mut bounds = RECT::default();
         GetWindowRect(owner, &mut bounds).ok()?;
-        let valid = |r: RECT| {
-            r.bottom > r.top
-                && r.bottom - r.top < 256
-                && (r.left != 0 || r.top != 0)
-                && r.left >= bounds.left
-                && r.left < bounds.right
-                && r.bottom >= bounds.top
-                && r.top < bounds.bottom
-        };
-        // Browser text stores can report no layout for an empty caret range.
-        // Retry the preceding character before asking Win32 for the caret.
-        if let Ok(view) = ctx.GetActiveView()
-            && let Ok(range) = crate::tsf::selection(ctx, ec)
-        {
-            for previous in [false, true] {
-                if previous {
-                    let mut shifted = 0;
-                    if range
-                        .ShiftStart(ec, -1, &mut shifted, std::ptr::null())
-                        .is_err()
-                        || shifted == 0
-                    {
-                        break;
-                    }
-                }
-                let mut r = RECT::default();
-                let mut clipped = BOOL::default();
-                if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok()
-                    && !clipped.as_bool()
-                    && valid(r)
-                {
-                    if previous {
-                        r.left = r.right;
-                    }
-                    if valid(r) {
-                        return Some(r);
-                    }
-                }
+        let dpi = GetDpiForWindow(owner).max(96) as i32;
+
+        if let Some(r) = text_ext_rect(ctx, ec, comp_range, owner) {
+            // Allow one post-layout confirmation if this was the first character or layout was dirty.
+            return Some((Anchor::Exact(r), true));
+        }
+        if let Some(r) = gui_caret(bounds, dpi) {
+            return Some((Anchor::Exact(r), true));
+        }
+        let view_hwnd = ctx
+            .GetActiveView()
+            .and_then(|v| v.GetWnd())
+            .unwrap_or_default();
+        for hwnd in [GetFocus(), view_hwnd, owner] {
+            if let Some(r) = ime_rect(hwnd, bounds, dpi) {
+                return Some((Anchor::Exact(r), true));
             }
         }
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(
-            windows::Win32::System::Threading::GetCurrentThreadId(),
-            &mut info,
-        )
-        .is_ok()
-            && !info.hwndCaret.is_invalid()
+        // Keep the previous confirmed exact caret anchor for this active word so
+        // transient TS_E_NOLAYOUT right after SetText never makes the menu jump away.
+        if let Some(prev) = prev_anchor
+            && let Some(r) = valid_rect(prev, bounds, dpi)
         {
-            let mut p = POINT {
-                x: info.rcCaret.left,
-                y: info.rcCaret.top,
-            };
-            if (p.x != 0 || p.y != 0) && ClientToScreen(info.hwndCaret, &mut p).as_bool() {
-                let r = RECT {
-                    left: p.x,
-                    right: p.x + 1,
-                    top: p.y,
-                    bottom: p.y + (info.rcCaret.bottom - info.rcCaret.top).max(16),
-                };
-                if valid(r) {
-                    return Some(r);
-                }
-            }
-        }
-        for hwnd in [GetFocus(), owner] {
-            if let Some(p) = ime_point(hwnd) {
-                let r = RECT {
-                    left: p.x,
-                    right: p.x + 1,
-                    top: p.y,
-                    bottom: p.y + 1,
-                };
-                if valid(r) {
-                    return Some(r);
-                }
-            }
+            return Some((Anchor::Exact(r), true));
         }
         let view = ctx.GetActiveView().and_then(|v| v.GetScreenExt()).ok();
+        let compact_max = (200 * dpi / 96).max(160);
         if let Some(rect) = view
             && rect.bottom > rect.top
-            && rect.bottom - rect.top <= 160
+            && rect.bottom - rect.top <= compact_max
+            && let Some(r) = valid_rect(rect, bounds, dpi)
         {
-            return fallback_anchor(bounds, Some(rect));
-        }
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor).is_ok() {
-            let r = RECT {
-                left: cursor.x,
-                right: cursor.x + 1,
-                top: cursor.y,
-                bottom: cursor.y + 16,
+            let compact = RECT {
+                left: r.left,
+                right: r.left + 1,
+                top: r.top,
+                bottom: r.bottom,
             };
-            if valid(r) {
-                return Some(r);
-            }
+            return Some((Anchor::Fallback(compact), true));
         }
-        fallback_anchor(bounds, view)
+        // Never fall back to the mouse cursor (GetCursorPos): it is usually far away
+        // from the typed word. Anchor cleanly inside the editor and let OnLayoutChange
+        // or the post-layout timer snap to the exact caret rect.
+        fallback_anchor(bounds, view).map(|r| (Anchor::Fallback(r), true))
     }
 }
 
@@ -523,7 +817,7 @@ impl Menu {
         if self.frozen.get()
             || !crate::config::enabled("AiSuggestions")
             || self.hover.get().is_some()
-            || unsafe { GetForegroundWindow() } != self.owner
+            || !is_active_owner(self.owner)
         {
             self.freeze();
             return;
@@ -593,23 +887,44 @@ impl Menu {
         self.options().len() + usize::from(self.has_latin_footer())
     }
 
+    fn poll_initial(&self) {
+        if let Ok(items) = self.rx.try_recv() {
+            let _ = self.items.set(items);
+            self.show();
+        }
+    }
+
     fn poll(&self) {
-        match self.rx.try_recv() {
-            Err(TryRecvError::Empty) if self.items.get().is_none() && self.ticks.get() < 32 => {
-                self.ticks.set(self.ticks.get() + 1);
-                return;
-            }
-            Ok(items) => {
-                let _ = self.items.set(items);
-            }
-            _ => {
-                let _ = self.items.set(vec![]);
+        if self.items.get().is_none() {
+            match self.rx.try_recv() {
+                Err(TryRecvError::Empty) if self.ticks.get() < 32 => {
+                    self.ticks.set(self.ticks.get() + 1);
+                }
+                Ok(items) => {
+                    let _ = self.items.set(items);
+                }
+                _ => {
+                    let _ = self.items.set(vec![]);
+                }
             }
         }
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd.get()), 1);
+        if self.needs_refresh.get() && self.refresh_tries.get() < 12 {
+            self.refresh_tries.set(self.refresh_tries.get() + 1);
+            if let Some(rect) = (self.refresh)() {
+                self.origin.set(Anchor::Exact(rect));
+                self.needs_refresh.set(false);
+            }
         }
-        self.show();
+        let items_ready = self.items.get().is_some();
+        let anchor_ready = self.origin.get().is_exact() || self.refresh_tries.get() >= 3;
+        if items_ready && anchor_ready {
+            self.show();
+        }
+        if items_ready && (!self.needs_refresh.get() || self.refresh_tries.get() >= 12) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd.get()), 1);
+            }
+        }
     }
 
     fn visible_arabic_count(&self) -> usize {
@@ -643,25 +958,23 @@ impl Menu {
             return;
         }
         unsafe {
-            if GetForegroundWindow() != self.owner
-                || !IsWindowVisible(self.owner).as_bool()
-                || IsIconic(self.owner).as_bool()
-            {
+            if !is_active_owner(self.owner) {
                 return;
             }
+            let origin = self.origin.get().rect();
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if !GetMonitorInfoW(
-                MonitorFromRect(&self.origin, MONITOR_DEFAULTTONEAREST),
+                MonitorFromRect(&origin, MONITOR_DEFAULTTONEAREST),
                 &mut info,
             )
             .as_bool()
             {
                 return;
             }
-            let (x, y) = fit(self.origin, info.rcWork, self.width, total_h);
+            let (x, y) = fit(origin, info.rcWork, self.width, total_h);
             if let Err(error) = SetWindowPos(
                 h,
                 Some(HWND_TOPMOST),
@@ -1429,7 +1742,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_LBUTTONDOWN => {
                 let y = (l.0 >> 16) as i16 as i32;
-                if unsafe { GetForegroundWindow() } == menu.owner
+                if is_active_owner(menu.owner)
                     && let Some(idx) = menu.hit_row(l.0 as i16 as i32, y)
                 {
                     (menu.choose)(idx);
@@ -1467,6 +1780,108 @@ fn missing_layout_uses_visible_editor() {
     assert_eq!(p.left, -800);
     assert!((20..900).contains(&p.top));
     assert!(fallback_anchor(RECT::default(), None).is_none());
+}
+
+#[test]
+fn anchor_validation_and_reposition_handle_multimonitor_and_large_text() {
+    let left_monitor_window = RECT {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1032,
+    };
+    // Rejects all-zero and far off-window rects
+    assert_eq!(valid_rect(RECT::default(), left_monitor_window, 96), None);
+    assert_eq!(
+        valid_rect(
+            RECT {
+                left: -32000,
+                top: -32000,
+                right: -31999,
+                bottom: -31980,
+            },
+            left_monitor_window,
+            96,
+        ),
+        None
+    );
+    // Accepts negative-X monitor caret and normalizes zero-height caret rect
+    let zero_h = valid_rect(
+        RECT {
+            left: -900,
+            top: 300,
+            right: -900,
+            bottom: 300,
+        },
+        left_monitor_window,
+        96,
+    )
+    .unwrap();
+    assert_eq!(zero_h.left, -900);
+    assert!(zero_h.bottom > zero_h.top);
+
+    // Accepts large PowerPoint heading text (> 256px at 150% DPI)
+    let large_title = valid_rect(
+        RECT {
+            left: -1200,
+            top: 150,
+            right: -600,
+            bottom: 440,
+        },
+        left_monitor_window,
+        144,
+    );
+    assert!(large_title.is_some());
+
+    // Verify Popup::reposition promotes Fallback anchor to Exact and clears needs_refresh
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(vec!["إزيك".into()]);
+    let popup = Popup(Rc::new(Menu {
+        hwnd: Cell::default(),
+        origin: Cell::new(Anchor::Fallback(RECT {
+            left: -960,
+            top: 990,
+            right: -959,
+            bottom: 991,
+        })),
+        needs_refresh: Cell::new(true),
+        refresh_tries: Cell::new(0),
+        owner: HWND::default(),
+        raw_text: "ezayak".into(),
+        row: 32,
+        footer_h: 30,
+        div_h: 7,
+        pad: 6,
+        width: 228,
+        rx,
+        items: OnceCell::new(),
+        reviewed: OnceCell::new(),
+        history: RefCell::default(),
+        review: RefCell::default(),
+        ai_state: Cell::new(0),
+        frozen: Cell::new(false),
+        index: Cell::new(0),
+        hover: Cell::new(None),
+        ticks: Cell::new(0),
+        choose: Box::new(|_| {}),
+        refresh: Box::new(|| None),
+        dark: true,
+        pick_mode: 0,
+        horizontal: false,
+        page_size: 4,
+        font: 16,
+        dpi: 96,
+    }));
+    assert_eq!(popup.exact_origin(), None);
+    let word_rect = RECT {
+        left: -1400,
+        top: 220,
+        right: -1340,
+        bottom: 244,
+    };
+    popup.reposition(word_rect);
+    assert_eq!(popup.exact_origin(), Some(word_rect));
+    assert!(!popup.0.needs_refresh.get());
 }
 
 #[test]
@@ -1527,7 +1942,9 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
         let _ = tx.send(items);
         Popup(Rc::new(Menu {
             hwnd: Cell::default(),
-            origin: RECT::default(),
+            origin: Cell::new(Anchor::Fallback(RECT::default())),
+            needs_refresh: Cell::new(false),
+            refresh_tries: Cell::new(0),
             owner: HWND::default(),
             raw_text: raw.to_owned(),
             row: 32,
@@ -1546,6 +1963,7 @@ fn popup_selection_and_latin_footer_fallback_behavior() {
             hover: Cell::new(None),
             ticks: Cell::new(0),
             choose: Box::new(|_| {}),
+            refresh: Box::new(|| None),
             dark: true,
             pick_mode: 0,
             horizontal: false,
@@ -1652,12 +2070,14 @@ fn popup_live_desktop_render() {
         let size = crate::config::number("CandidateSize", 16).clamp(14, 36) as i32;
         let menu = Rc::new(Menu {
             hwnd: Cell::default(),
-            origin: RECT {
+            origin: Cell::new(Anchor::Exact(RECT {
                 left: 160,
                 top: 150,
                 right: 161,
                 bottom: 174,
-            },
+            })),
+            needs_refresh: Cell::new(false),
+            refresh_tries: Cell::new(0),
             owner,
             raw_text: "ezayak".into(),
             row: (size + 11) * dpi / 96,
@@ -1676,6 +2096,7 @@ fn popup_live_desktop_render() {
             hover: Cell::new(None),
             ticks: Cell::new(0),
             choose: Box::new(move |idx| picked_cb.set(Some(idx))),
+            refresh: Box::new(|| None),
             dark: crate::config::dark(),
             pick_mode: 0,
             horizontal: false,
